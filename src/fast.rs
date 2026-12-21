@@ -18,9 +18,18 @@ pub enum Ir {
     /// `]`: index of the matching Open in the IR.
     Close(u32),
     /// A loop whose body only adds to fixed offsets and changes the loop cell by `step` (±1).
-    Mul { step: i64, targets: Vec<(i64, i64)>, lo: i64, hi: i64, body: u32 },
+    /// `pre`: a move folded in front of the loop (`pre_n` commands).
+    Mul { step: i64, targets: Vec<(i64, i64)>, lo: i64, hi: i64, body: u32, pre: i64, pre_n: u32 },
     /// `[>]`, `[<<]`, ...: move by `stride` until a zero cell.
-    Scan { stride: i64, body: u32 },
+    Scan { stride: i64, body: u32, pre: i64, pre_n: u32 },
+    /// A move followed by `[` (the move takes `n - 1` commands).
+    MoveOpen(i64, u32),
+    /// A move followed by `]`.
+    MoveClose(i64, u32),
+    /// A straight run of `+ - < >`: add to cells at offsets, then move by `net`.
+    /// `lo..=hi` are the offsets the run passes through. `range` (only with
+    /// overflow=error) is the lowest and highest running total each cell reaches.
+    Block { adds: Vec<(i64, i64)>, net: i64, lo: i64, hi: i64, range: Vec<(i64, i64)> },
     Marker,
     Assert(u32),
     /// A breakpoint requested on the command line (stop before the next op).
@@ -43,7 +52,15 @@ pub enum Halt {
     Marker,
 }
 
+
+
 pub fn compile(p: &Program, wrap: bool, negative: bool, barriers: &HashSet<usize>) -> Vec<IrOp> {
+    compile_with(p, wrap, negative, barriers, true)
+}
+
+/// `fuse` folds a move into the bracket or loop after it. (Folding a run into the
+/// `]` after it measured slower: the separate `]` branch predicts better.) `profile` turns it off so that every loop keeps its own ops.
+pub fn compile_with(p: &Program, wrap: bool, negative: bool, barriers: &HashSet<usize>, fuse: bool) -> Vec<IrOp> {
     let ops = &p.ops;
     let mut out: Vec<IrOp> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -60,6 +77,11 @@ pub fn compile(p: &Program, wrap: bool, negative: bool, barriers: &HashSet<usize
             OpKind::Assert(a) => {
                 out.push(IrOp { ir: Ir::Assert(a), src: i as u32, n: 0 });
                 i += 1;
+            }
+            OpKind::Cmd(Cmd::Inc | Cmd::Dec | Cmd::Left | Cmd::Right) if block_at(p, i, barriers).is_some() => {
+                let (ir, j) = block_at(p, i, barriers).unwrap();
+                out.push(IrOp { ir, src: i as u32, n: (j - i) as u32 });
+                i = j;
             }
             OpKind::Cmd(c @ (Cmd::Inc | Cmd::Dec | Cmd::Left | Cmd::Right)) => {
                 let is_move = matches!(c, Cmd::Left | Cmd::Right);
@@ -93,9 +115,32 @@ pub fn compile(p: &Program, wrap: bool, negative: bool, barriers: &HashSet<usize
             }
             OpKind::Cmd(Cmd::Open) => {
                 let close = p.jump[i] as usize;
-                if let Some(ir) = try_optimize(p, i, close, wrap, barriers) {
-                    out.push(IrOp { ir, src: i as u32, n: (close - i + 1) as u32 });
+                let pre = match out.last() {
+                    Some(IrOp { ir: Ir::Move(d), src, n }) if fuse => Some((*d, *src, *n)),
+                    _ => None,
+                };
+                if let Some(mut ir) = try_optimize(p, i, close, wrap, barriers) {
+                    let mut src = i as u32;
+                    let mut n = (close - i + 1) as u32;
+                    if let Some((d, s0, n0)) = pre {
+                        out.pop();
+                        match &mut ir {
+                            Ir::Mul { pre, pre_n, .. } | Ir::Scan { pre, pre_n, .. } => {
+                                *pre = d;
+                                *pre_n = n0;
+                            }
+                            _ => unreachable!(),
+                        }
+                        src = s0;
+                        n += n0;
+                    }
+                    out.push(IrOp { ir, src, n });
                     i = close + 1;
+                } else if let Some((d, s0, n0)) = pre {
+                    out.pop();
+                    stack.push(out.len());
+                    out.push(IrOp { ir: Ir::MoveOpen(d, 0), src: s0, n: n0 + 1 });
+                    i += 1;
                 } else {
                     stack.push(out.len());
                     out.push(IrOp { ir: Ir::Open(0), src: i as u32, n: 1 });
@@ -104,14 +149,73 @@ pub fn compile(p: &Program, wrap: bool, negative: bool, barriers: &HashSet<usize
             }
             OpKind::Cmd(Cmd::Close) => {
                 let o = stack.pop().expect("brackets are matched");
-                let here = out.len();
-                out.push(IrOp { ir: Ir::Close(o as u32), src: i as u32, n: 1 });
-                out[o].ir = Ir::Open(here as u32);
+                let last = out.len() - 1;
+                let here;
+                match &mut out[last] {
+                    IrOp { ir: Ir::Move(d), src, n } if fuse && last > o => {
+                        let (d, src, n) = (*d, *src, *n);
+                        out[last] = IrOp { ir: Ir::MoveClose(d, o as u32), src, n: n + 1 };
+                        here = last;
+                    }
+                    _ => {
+                        here = out.len();
+                        out.push(IrOp { ir: Ir::Close(o as u32), src: i as u32, n: 1 });
+                    }
+                }
+                match &mut out[o].ir {
+                    Ir::Open(t) | Ir::MoveOpen(_, t) => *t = here as u32,
+                    _ => unreachable!(),
+                }
                 i += 1;
             }
         }
     }
     out
+}
+
+/// A run of `+ - < >` starting at `i` that both moves and changes cells, as one Block.
+fn block_at(p: &Program, i: usize, barriers: &HashSet<usize>) -> Option<(Ir, usize)> {
+    let mut off = 0i64;
+    let (mut lo, mut hi) = (0i64, 0i64);
+    let mut cells: Vec<(i64, i64, i64, i64)> = Vec::new(); // offset, total, lowest, highest
+    let (mut moves, mut adds) = (false, false);
+    let mut j = i;
+    while j < p.ops.len() && (j == i || !barriers.contains(&j)) {
+        let OpKind::Cmd(c) = p.ops[j].kind else { break };
+        match c {
+            Cmd::Left | Cmd::Right => {
+                off += if c == Cmd::Right { 1 } else { -1 };
+                lo = lo.min(off);
+                hi = hi.max(off);
+                moves = true;
+            }
+            Cmd::Inc | Cmd::Dec => {
+                let d = if c == Cmd::Inc { 1 } else { -1 };
+                match cells.iter_mut().find(|x| x.0 == off) {
+                    Some(x) => {
+                        x.1 += d;
+                        x.2 = x.2.min(x.1);
+                        x.3 = x.3.max(x.1);
+                    }
+                    None => cells.push((off, d, d.min(0), d.max(0))),
+                }
+                adds = true;
+            }
+            _ => break,
+        }
+        j += 1;
+    }
+    if !(moves && adds) {
+        return None;
+    }
+    let ir = Ir::Block {
+        adds: cells.iter().filter(|x| x.1 != 0).map(|x| (x.0, x.1)).collect(),
+        net: off,
+        lo,
+        hi,
+        range: cells.iter().map(|x| (x.0, x.2)).chain(cells.iter().map(|x| (x.0, x.3))).collect(),
+    };
+    Some((ir, j))
 }
 
 fn try_optimize(p: &Program, open: usize, close: usize, wrap: bool, barriers: &HashSet<usize>) -> Option<Ir> {
@@ -152,12 +256,12 @@ fn try_optimize(p: &Program, open: usize, close: usize, wrap: bool, barriers: &H
         let step = deltas.get(&0).copied().unwrap_or(0);
         if step == -1 || (step == 1 && wrap) {
             let targets: Vec<(i64, i64)> = deltas.iter().filter(|(o, d)| **o != 0 && **d != 0).map(|(o, d)| (*o, *d)).collect();
-            return Some(Ir::Mul { step, targets, lo, hi, body });
+            return Some(Ir::Mul { step, targets, lo, hi, body, pre: 0, pre_n: 0 });
         }
         None
     } else if deltas.values().all(|d| *d == 0) && lo == off.min(0) && hi == off.max(0) {
         // Only monotonic bodies, so intermediate positions never pass the end points.
-        Some(Ir::Scan { stride: off, body })
+        Some(Ir::Scan { stride: off, body, pre: 0, pre_n: 0 })
     } else {
         None
     }
@@ -190,6 +294,9 @@ pub struct Exec {
     /// Exact op index of the last fault (found by replaying the failing op step by step).
     fault_pc: Option<usize>,
     scratch: Vec<u32>,
+    /// Annotations compiled on the first run.
+    canns: Vec<crate::cann::CAnn>,
+    undo: Vec<(u32, Option<i64>)>,
 }
 
 const CHECK_EVERY: u32 = 1 << 20;
@@ -206,6 +313,8 @@ impl Exec {
             deadline: timeout.map(|t| Instant::now() + Duration::from_secs_f64(t)),
             fault_pc: None,
             scratch: Vec::new(),
+            canns: Vec::new(),
+            undo: Vec::new(),
         }
     }
 
@@ -229,29 +338,12 @@ impl Exec {
                 return $h;
             }};
         }
-        macro_rules! tr {
-            ($e:expr) => {
-                match $e {
-                    Ok(v) => v,
-                    Err(f) => bail!(Halt::Fault(f)),
-                }
-            };
-        }
-        // A fault inside a folded or optimized op: the machine is still in the state
-        // from before that op, so re-run it one command at a time for the exact spot.
-        macro_rules! rp {
-            ($e:expr, $src:expr, $n:expr) => {
-                match $e {
-                    Ok(v) => v,
-                    Err(f) => {
-                        let (f2, pc2) = replay(p, m, $src as usize, $n as usize, f);
-                        self.fault_pc = Some(pc2);
-                        bail!(Halt::Fault(f2))
-                    }
-                }
-            };
-        }
         self.fault_pc = None;
+        let wrap = m.cfg.overflow == crate::machine::Overflow::Wrap;
+        let mask = m.max as i64;
+        if self.canns.len() != p.annots.len() {
+            self.canns = crate::cann::compile_all(p, m);
+        }
         let len = self.ir.len();
         loop {
             if ip >= len {
@@ -272,91 +364,284 @@ impl Exec {
             let cur = ip;
             let before = m.steps;
             let op = &self.ir[ip];
-            match &op.ir {
-                Ir::Add(d) => {
-                    rp!(m.add(*d), op.src, op.n);
+            // The common cases, inline: wrapping cells and moves inside the tape as it
+            // is. Anything else (growing the tape, overflow=error, faults, I/O,
+            // annotations, stops) goes to `slow`, which handles every op.
+            let tlen = m.tape.len() as i64;
+            let done = match &op.ir {
+                Ir::Add(d) if wrap => {
+                    let j = m.idx;
+                    m.tape[j] = ((m.tape[j] as i64 + d) & mask) as u32;
                     m.steps += op.n as u64;
                     ip += 1;
+                    true
                 }
                 Ir::Move(d) => {
-                    rp!(m.move_by(*d), op.src, op.n);
-                    m.steps += op.n as u64;
-                    ip += 1;
-                }
-                Ir::Out => {
-                    tr!(m.write());
-                    m.steps += 1;
-                    ip += 1;
-                }
-                Ir::In => {
-                    m.read();
-                    m.steps += 1;
-                    ip += 1;
+                    let to = m.idx as i64 + d;
+                    if to >= 0 && to < tlen {
+                        m.idx = to as usize;
+                        m.steps += op.n as u64;
+                        ip += 1;
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Ir::Open(t) => {
                     m.steps += 1;
-                    ip = if m.cell() == 0 { *t as usize + 1 } else { ip + 1 };
+                    ip = if m.tape[m.idx] == 0 { *t as usize + 1 } else { ip + 1 };
+                    true
                 }
                 Ir::Close(t) => {
                     m.steps += 1;
-                    ip = if m.cell() != 0 { *t as usize + 1 } else { ip + 1 };
+                    ip = if m.tape[m.idx] != 0 { *t as usize + 1 } else { ip + 1 };
+                    true
                 }
-                Ir::Mul { step, targets, lo, hi, body } => {
-                    let v = m.cell();
-                    if v != 0 {
-                        let k = if *step == -1 { v as i64 } else { m.max as i64 + 1 - v as i64 };
-                        rp!(m.ensure(*lo, *hi), op.src, op.n);
-                        self.scratch.clear();
-                        for (o, mul) in targets {
-                            let v = rp!(m.peek_add(*o, k * mul), op.src, op.n);
-                            self.scratch.push(v);
-                        }
-                        for ((o, _), v) in targets.iter().zip(&self.scratch) {
-                            m.write_at(*o, *v);
-                        }
-                        m.set(0);
-                        m.steps += 1 + k as u64 * (*body as u64 + 1);
-                        if PROF {
-                            self.iters[cur] += k as u64;
-                        }
+                Ir::MoveOpen(d, t) => {
+                    let to = m.idx as i64 + d;
+                    if to >= 0 && to < tlen {
+                        m.idx = to as usize;
+                        m.steps += op.n as u64;
+                        ip = if m.tape[m.idx] == 0 { *t as usize + 1 } else { ip + 1 };
+                        true
                     } else {
-                        m.steps += 1;
+                        false
                     }
-                    ip += 1;
                 }
-                Ir::Scan { stride, body } => {
-                    let mut k = 0u64;
-                    let start = m.ptr();
-                    while m.cell() != 0 {
-                        if let Err(f) = m.move_by(*stride) {
-                            m.place(start);
-                            rp!(Err::<(), Fault>(f), op.src, op.n);
+                Ir::MoveClose(d, t) => {
+                    let to = m.idx as i64 + d;
+                    if to >= 0 && to < tlen {
+                        m.idx = to as usize;
+                        m.steps += op.n as u64;
+                        ip = if m.tape[m.idx] != 0 { *t as usize + 1 } else { ip + 1 };
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Ir::Block { adds, net, lo, hi, .. } if wrap => {
+                    let base = m.idx as i64;
+                    if base + lo >= 0 && base + hi < tlen {
+                        for (o, d) in adds {
+                            let j = (base + o) as usize;
+                            m.tape[j] = ((m.tape[j] as i64 + d) & mask) as u32;
                         }
+                        m.idx = (base + net) as usize;
+                        m.steps += op.n as u64;
+                        ip += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Ir::Mul { step, targets, lo, hi, body, pre, pre_n } if wrap => {
+                    let base = m.idx as i64 + pre;
+                    if base + lo >= 0 && base + hi < tlen {
+                        m.idx = base as usize;
+                        m.steps += *pre_n as u64;
+                        let v = m.tape[m.idx];
+                        if v != 0 {
+                            let k = if *step == -1 { v as i64 } else { mask + 1 - v as i64 };
+                            for (o, mul) in targets {
+                                let j = (base + o) as usize;
+                                m.tape[j] = ((m.tape[j] as i64 + k * mul) & mask) as u32;
+                            }
+                            m.tape[m.idx] = 0;
+                            m.steps += 1 + k as u64 * (*body as u64 + 1);
+                            if PROF {
+                                self.iters[cur] += k as u64;
+                            }
+                        } else {
+                            m.steps += 1;
+                        }
+                        ip += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Ir::Scan { stride, body, pre, pre_n } => {
+                    let start = m.idx as i64 + pre;
+                    let mut at = start;
+                    let mut k = 0u64;
+                    let mut inside = at >= 0 && at < tlen;
+                    while inside && m.tape[at as usize] != 0 {
+                        at += stride;
                         k += 1;
+                        inside = at >= 0 && at < tlen;
                     }
-                    m.steps += 1 + k * (*body as u64 + 1);
-                    if PROF {
-                        self.iters[cur] += k;
+                    if inside {
+                        m.idx = at as usize;
+                        m.steps += *pre_n as u64 + 1 + k * (*body as u64 + 1);
+                        if PROF {
+                            self.iters[cur] += k;
+                        }
+                        ip += 1;
                     }
-                    ip += 1;
+                    inside
                 }
-                Ir::Marker => {
-                    if stop_markers {
-                        bail!(Halt::Marker);
-                    }
-                    ip += 1;
+                _ => false,
+            };
+            if !done {
+                match self.slow::<PROF>(m, p, ip, stop_markers, wrap) {
+                    Ok(next) => ip = next,
+                    Err(h) => bail!(h),
                 }
-                Ir::Assert(a) => {
-                    tr!(m.apply_annotation(&p.annots[*a as usize]));
-                    ip += 1;
-                }
-                Ir::Break => bail!(Halt::Break),
             }
             if PROF {
                 self.counts[cur] += 1;
                 self.steps[cur] += m.steps - before;
             }
         }
+    }
+
+    /// Run the op at `ip` in full generality. Returns the next ip, or why to stop.
+    #[cold]
+    #[inline(never)]
+    fn slow<const PROF: bool>(&mut self, m: &mut Machine, p: &Program, ip: usize, stop_markers: bool, wrap: bool) -> Result<usize, Halt> {
+        macro_rules! tr {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(f) => return Err(Halt::Fault(f)),
+                }
+            };
+        }
+        // A fault inside a folded or optimized op: the machine is still in the state
+        // from before that op, so re-run it one command at a time for the exact spot.
+        macro_rules! rp {
+            ($e:expr, $src:expr, $n:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(f) => {
+                        let (f2, pc2) = replay(p, m, $src as usize, $n as usize, f);
+                        self.fault_pc = Some(pc2);
+                        return Err(Halt::Fault(f2));
+                    }
+                }
+            };
+        }
+        let cur = ip;
+        let op = &self.ir[ip];
+        let mut next = ip + 1;
+        match &op.ir {
+            Ir::Add(d) => {
+                rp!(m.add(*d), op.src, op.n);
+                m.steps += op.n as u64;
+            }
+            Ir::Move(d) => {
+                rp!(m.move_by(*d), op.src, op.n);
+                m.steps += op.n as u64;
+            }
+            Ir::Out => {
+                tr!(m.write());
+                m.steps += 1;
+            }
+            Ir::In => {
+                m.read();
+                m.steps += 1;
+            }
+            Ir::Open(t) => {
+                m.steps += 1;
+                if m.cell() == 0 {
+                    next = *t as usize + 1;
+                }
+            }
+            Ir::Close(t) => {
+                m.steps += 1;
+                if m.cell() != 0 {
+                    next = *t as usize + 1;
+                }
+            }
+            Ir::Mul { step, targets, lo, hi, body, pre, pre_n } => {
+                if *pre_n != 0 {
+                    rp!(m.move_by(*pre), op.src, *pre_n);
+                    m.steps += *pre_n as u64;
+                }
+                let (src, n) = (op.src + pre_n, op.n - pre_n);
+                let v = m.cell();
+                if v != 0 {
+                    let k = if *step == -1 { v as i64 } else { m.max as i64 + 1 - v as i64 };
+                    rp!(m.ensure(*lo, *hi), src, n);
+                    self.scratch.clear();
+                    for (o, mul) in targets {
+                        let v = rp!(m.peek_add(*o, k * mul), src, n);
+                        self.scratch.push(v);
+                    }
+                    for ((o, _), v) in targets.iter().zip(&self.scratch) {
+                        m.write_at(*o, *v);
+                    }
+                    m.set(0);
+                    m.steps += 1 + k as u64 * (*body as u64 + 1);
+                    if PROF {
+                        self.iters[cur] += k as u64;
+                    }
+                } else {
+                    m.steps += 1;
+                }
+            }
+            Ir::Scan { stride, body, pre, pre_n } => {
+                if *pre_n != 0 {
+                    rp!(m.move_by(*pre), op.src, *pre_n);
+                    m.steps += *pre_n as u64;
+                }
+                let (src, n) = (op.src + pre_n, op.n - pre_n);
+                let mut k = 0u64;
+                let start = m.ptr();
+                while m.cell() != 0 {
+                    if let Err(f) = m.move_by(*stride) {
+                        m.place(start);
+                        rp!(Err::<(), Fault>(f), src, n);
+                    }
+                    k += 1;
+                }
+                m.steps += 1 + k * (*body as u64 + 1);
+                if PROF {
+                    self.iters[cur] += k;
+                }
+            }
+            Ir::MoveOpen(d, t) => {
+                rp!(m.move_by(*d), op.src, op.n - 1);
+                m.steps += op.n as u64;
+                if m.cell() == 0 {
+                    next = *t as usize + 1;
+                }
+            }
+            Ir::MoveClose(d, t) => {
+                rp!(m.move_by(*d), op.src, op.n - 1);
+                m.steps += op.n as u64;
+                if m.cell() != 0 {
+                    next = *t as usize + 1;
+                }
+            }
+            Ir::Block { adds, net, lo, hi, range } => {
+                rp!(m.ensure(*lo, *hi), op.src, op.n);
+                if !wrap {
+                    // A cell may go out of range part-way and come back.
+                    for (o, d) in range {
+                        rp!(m.peek_add(*o, *d), op.src, op.n);
+                    }
+                }
+                for (o, d) in adds {
+                    let v = rp!(m.peek_add(*o, *d), op.src, op.n);
+                    m.write_at(*o, v);
+                }
+                rp!(m.move_by(*net), op.src, op.n);
+                m.steps += op.n as u64;
+            }
+            Ir::Marker => {
+                if stop_markers {
+                    return Err(Halt::Marker);
+                }
+            }
+            Ir::Assert(a) => {
+                if !crate::cann::apply(m, &self.canns[*a as usize], &mut self.undo) {
+                    tr!(m.apply_annotation(&p.annots[*a as usize]));
+                }
+            }
+            Ir::Break => return Err(Halt::Break),
+        }
+        Ok(next)
     }
 }
 
@@ -380,9 +665,26 @@ mod tests {
         }
     }
 
-    fn gen_prog(r: &mut Rng, depth: u32, len: u32) -> String {
+    const ANNOTS: [&str; 10] = [
+        "{mark A}",
+        "{mark B=p+1}",
+        "{p>=A}",
+        "{c<200}",
+        "{@A+1<250 B-A<9}",
+        "{(c=0)+(@+1=0)<=1}",
+        "{A%3!=2 x<100}",
+        "{@0:+2<240}",
+        "{mark A=B-1 mark B}",
+        "{last!=7 read<=3}",
+    ];
+
+    fn gen_prog(r: &mut Rng, depth: u32, len: u32, annot: bool) -> String {
         let mut s = String::new();
         for _ in 0..len {
+            if annot && r.pick(5) == 0 {
+                s.push_str(ANNOTS[r.pick(ANNOTS.len() as u64) as usize]);
+                continue;
+            }
             match r.pick(if depth < 3 { 9 } else { 8 }) {
                 0 | 1 => s.push('+'),
                 2 => s.push('-'),
@@ -393,7 +695,7 @@ mod tests {
                 _ => {
                     s.push('[');
                     let n = 1 + r.pick(6) as u32;
-                    s.push_str(&gen_prog(r, depth + 1, n));
+                    s.push_str(&gen_prog(r, depth + 1, n, annot));
                     s.push(']');
                 }
             }
@@ -415,6 +717,7 @@ mod tests {
 
     fn slow_pc(p: &Program, input: &[u8], cfg: &Config) -> Option<usize> {
         let mut m = Machine::new(cfg.clone(), input.to_vec());
+        m.names = p.names();
         let mut pc = 0;
         loop {
             match step(p, &mut m, &mut pc) {
@@ -431,9 +734,14 @@ mod tests {
     fn fast_matches_step_interpreter() {
         let mut r = Rng(0x9e3779b97f4a7c15);
         let mut compared = 0;
-        for i in 0..4000 {
+        // BFDEV_FUZZ=200000 cargo test --release fast_matches for a longer run.
+        let total: usize = std::env::var("BFDEV_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+        for i in 0..total {
             let n = 4 + r.pick(20) as u32;
-            let src = gen_prog(&mut r, 0, n);
+            // Every fourth program also has annotations (with a layout name x).
+            let annot = i % 4 == 3;
+            let src = gen_prog(&mut r, 0, n, annot);
+            let src = if annot { format!("{{layout x=1}}{src}") } else { src };
             let p = Program::parse("fuzz", &src);
             let cfg = Config {
                 cells: [8, 16][i % 2],
@@ -444,11 +752,13 @@ mod tests {
             };
             let input: Vec<u8> = (0..r.pick(4)).map(|_| r.pick(256) as u8).collect();
             let mut a = Machine::new(cfg.clone(), input.clone());
+            a.names = p.names();
             let slow = run_slow(&p, &mut a);
             if matches!(slow, Err(Fault::StepLimit { .. })) {
                 continue;
             }
             let mut b = Machine::new(Config { max_steps: Some(10_000_000), ..cfg.clone() }, input.clone());
+            b.names = p.names();
             let ir = compile(&p, cfg.overflow == Overflow::Wrap, cfg.negative, &HashSet::new());
             let mut ex = Exec::new(ir, None, false);
             let fast = ex.run::<false>(&mut b, &p, false, false);
@@ -457,6 +767,13 @@ mod tests {
                     assert_eq!(a.steps, b.steps, "steps differ for {src}");
                     assert_eq!(a.out, b.out, "output differs for {src}");
                     assert_eq!(a.ptr(), b.ptr(), "ptr differs for {src}");
+                    let sorted = |m: &Machine| {
+                        let mut v: Vec<(String, i64)> = m.marks.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                        v.sort();
+                        v
+                    };
+                    assert_eq!(sorted(&a), sorted(&b), "marks differ for {src}");
+                    assert_eq!(a.last_mark_name(), b.last_mark_name(), "last mark differs for {src}");
                     let (lo, hi) = (-(a.org.max(b.org) as i64), 64);
                     for c in lo..hi {
                         assert_eq!(a.at(c), b.at(c), "cell {c} differs for {src}");
@@ -464,7 +781,7 @@ mod tests {
                     compared += 1;
                 }
                 (Err(fa), Halt::Fault(fb)) => {
-                    assert_eq!(fa.kind(), fb.kind(), "fault differs for {src}: {fa:?} vs {fb:?}");
+                    assert_eq!(fa, fb, "fault differs for {src}");
                     assert_eq!(slow_pc(&p, &input, &cfg), ex.pc(), "fault location differs for {src}");
                     assert_eq!(a.ptr(), b.ptr(), "fault ptr differs for {src}");
                     assert_eq!(a.steps, b.steps, "fault steps differ for {src}");
@@ -472,6 +789,6 @@ mod tests {
                 _ => panic!("outcome differs for {src}: slow={slow:?}"),
             }
         }
-        assert!(compared > 1000, "only {compared} programs compared");
+        assert!(compared > total / 4, "only {compared} programs compared");
     }
 }

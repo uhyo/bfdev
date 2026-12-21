@@ -1,3 +1,4 @@
+mod cann;
 mod check;
 mod fast;
 mod machine;
@@ -786,7 +787,7 @@ fn cmd_profile(file: &PathBuf, sem: &Sem, io: &Io, top: usize, json: bool) -> i3
     let p = load(file, json);
     require_valid(&p, json);
     let mut m = setup(&p, sem, io, json);
-    let ir = compile(&p, wrap(&m), m.cfg.negative, &HashSet::new());
+    let ir = fast::compile_with(&p, wrap(&m), m.cfg.negative, &HashSet::new(), false);
     let mut ex = Exec::new(ir, m.cfg.timeout, true);
     let halt = loop {
         match ex.run::<true>(&mut m, &p, false, true) {

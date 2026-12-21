@@ -1034,7 +1034,7 @@ impl Program {
         Ok(found)
     }
 
-    pub fn names(&self) -> std::collections::HashMap<String, Addr> {
+    pub fn names(&self) -> crate::machine::FxMap<String, Addr> {
         self.layout.iter().cloned().collect()
     }
 }

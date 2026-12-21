@@ -279,7 +279,7 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
         if let Some(ms) = &case.marks {
             for (k, v) in ms {
                 m.marks.insert(k.clone(), *v);
-                m.last_mark = Some(k.clone());
+                m.last_mark = Some(m.marks.slot(k));
             }
         }
         if let Err(e) = m.set_initial(case.tape.as_deref().unwrap_or(&[]), case.ptr.unwrap_or(0)) {
