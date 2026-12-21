@@ -1,0 +1,108 @@
+program = "rpn.bf"
+
+[config]
+cells = 16
+
+[[case]]
+name = "example: 3 4 + 2 *"
+input = "3 4 + 2 *\n"
+output = "14\n"
+
+[[case]]
+name = "minus: 100 7 -"
+input = "100 7 -\n"
+output = "93\n"
+
+[[case]]
+name = "max single number"
+input = "65535\n"
+output = "65535\n"
+
+[[case]]
+name = "single digit"
+input = "7\n"
+output = "7\n"
+
+[[case]]
+name = "zero"
+input = "0\n"
+output = "0\n"
+
+[[case]]
+name = "zeros inside result: 1000 1 +"
+input = "1000 1 +\n"
+output = "1001\n"
+
+[[case]]
+name = "times to max: 255 257 *"
+input = "255 257 *\n"
+output = "65535\n"
+
+[[case]]
+name = "minus to zero"
+input = "5 5 -\n"
+output = "0\n"
+
+[[case]]
+name = "times by zero"
+input = "0 9 *\n"
+output = "0\n"
+
+[[case]]
+name = "plus to max"
+input = "60000 5535 +\n"
+output = "65535\n"
+
+[[case]]
+name = "mixed: 10 2 3 * - 4 +"
+input = "10 2 3 * - 4 +\n"
+output = "8\n"
+
+[[case]]
+name = "eof terminated: 12 30 +"
+input = "12 30 +"
+output = "42\n"
+
+[[case]]
+name = "deep stack: 1..20 then 19 plus"
+input = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 + + + + + + + + + + + + + + + + + + +\n"
+output = "210\n"
+
+[[case]]
+name = "deep stack: 2^15 with 15 numbers"
+input = "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 * * * * * * * * * * * * * *\n"
+output = "32768\n"
+
+[[case]]
+name = "deep minus: 5000 100 200 300 + + -"
+input = "5000 100 200 300 + + -\n"
+output = "4400\n"
+
+[[case]]
+name = "multi-digit, zeros in operands: 10203 0 + 40506 +"
+input = "10203 0 + 40506 +\n"
+output = "50709\n"
+
+# ---- fragments ----
+
+[[case]]
+name = "fragment: decimal printer 1001"
+code = """
+>>++++++++++<<[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]>[-]>[-]>+>
+[>>++++++++++<<[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]>[-]>[-]>+>]
+<[>++++++[-<++++++++>]<-.[-]<<<<]++++++++++.[-]
+"""
+tape = [0, 1001]
+ptr = 1
+output = "1001\n"
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+expect_ptr = 0
+
+[[case]]
+name = "fragment: STAR case at e (6*7)"
+# layout: S T F N c e a b Pu 0 Po ; pointer at e
+code = "[<<<<<[->>>>>>+<<<<<<]>>>>>>[-<<<<<[-<+>>>>>>>+<<<<<<]>>>>>>[-<<<<<<+>>>>>>]<]<<<<<[-]+>->>>>>>>>+<<<<<-]"
+tape = [6, 7, 1, 0, 0, 1]
+ptr = 5
+expect_tape = [42, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+expect_ptr = 5

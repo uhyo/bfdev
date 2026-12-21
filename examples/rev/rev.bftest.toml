@@ -1,0 +1,11 @@
+# Tests for rev.bf. Run with: bfdev test examples/rev
+program = "rev.bf"
+
+[[case]]
+name = "rev: word"
+input = "stressed"
+output = "desserts"
+
+[[case]]
+name = "rev: empty input"
+output = ""

@@ -27,14 +27,14 @@ fn temp(name: &str, src: &str) -> String {
 
 #[test]
 fn run_prints_program_output() {
-    let o = bfdev(&["run", "examples/hello.bf"]);
+    let o = bfdev(&["run", "examples/hello/hello.bf"]);
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "Hello World!\n");
 }
 
 #[test]
 fn run_json_reports_status_and_steps() {
-    let (v, code) = json(&["run", "examples/rev.bf", "-i", "abc"]);
+    let (v, code) = json(&["run", "examples/rev/rev.bf", "-i", "abc"]);
     assert_eq!(code, 0);
     assert_eq!(v["status"], "halt");
     assert_eq!(v["output"], "cba");
@@ -101,7 +101,7 @@ fn debug_condition_and_markers() {
 
 #[test]
 fn trace_emits_json_lines() {
-    let o = bfdev(&["--json", "trace", "examples/rev.bf", "-i", "ab", "--limit", "3"]);
+    let o = bfdev(&["--json", "trace", "examples/rev/rev.bf", "-i", "ab", "--limit", "3"]);
     let lines: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[1]["op"], ",");
@@ -126,7 +126,7 @@ fn failing_test_is_reported() {
 
 #[test]
 fn strip_leaves_portable_code() {
-    let o = bfdev(&["strip", "examples/rev.bf"]);
+    let o = bfdev(&["strip", "examples/rev/rev.bf"]);
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), ">,[>,]<[.<]");
 }
 
@@ -141,7 +141,7 @@ fn config_pragma_and_flag_override() {
 
 #[test]
 fn annotate_shows_static_pointer() {
-    let (v, _) = json(&["annotate", "examples/rev.bf"]);
+    let (v, _) = json(&["annotate", "examples/rev/rev.bf"]);
     let lines = v["lines"].as_array().unwrap();
     assert_eq!(lines[3]["start"], "0"); // `>,[>,]`
     assert_eq!(lines[3]["end"], Value::Null);
@@ -178,10 +178,10 @@ fn layout_names_show_in_dumps_and_conditions() {
 
 #[test]
 fn break_by_comment_text() {
-    let (v, code) = json(&["debug", "examples/decimal.bf", "-i", "*", "--break", "if hundreds"]);
+    let (v, code) = json(&["debug", "examples/decimal/decimal.bf", "-i", "*", "--break", "if hundreds"]);
     assert_eq!(code, 0);
     assert_eq!(v["stops"][0]["at"]["line"], 17);
-    let o = bfdev(&["debug", "examples/decimal.bf", "--break", "no such comment"]);
+    let o = bfdev(&["debug", "examples/decimal/decimal.bf", "--break", "no such comment"]);
     assert_eq!(o.status.code(), Some(2));
 }
 
@@ -200,7 +200,7 @@ fn test_files_with_io_files_and_strict_tape() {
     let dir = std::path::Path::new(&temp("x", "")).parent().unwrap().to_path_buf();
     std::fs::write(dir.join("in.txt"), "hello").unwrap();
     std::fs::write(dir.join("out.txt"), "olleh").unwrap();
-    let rev = std::fs::canonicalize("examples/rev.bf").unwrap();
+    let rev = std::fs::canonicalize("examples/rev/rev.bf").unwrap();
     let t = temp(
         "io.bftest.toml",
         &format!(
@@ -224,7 +224,7 @@ fn test_files_with_io_files_and_strict_tape() {
 fn annotate_handles_closed_pipe() {
     use std::process::Stdio;
     let mut child = Command::new(env!("CARGO_BIN_EXE_bfdev"))
-        .args(["annotate", "examples/decimal.bf"])
+        .args(["annotate", "examples/decimal/decimal.bf"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

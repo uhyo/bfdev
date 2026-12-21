@@ -1,0 +1,126 @@
+program = "bigadd.bf"
+
+[[case]]
+name = "example: carry across 12 digits"
+input = "999999999999 1\n"
+output = "1000000000000\n"
+
+[[case]]
+name = "zero plus zero"
+input = "0 0\n"
+output = "0\n"
+
+[[case]]
+name = "single digits no carry"
+input = "3 4\n"
+output = "7\n"
+
+[[case]]
+name = "single digits with carry"
+input = "5 5\n"
+output = "10\n"
+
+[[case]]
+name = "zero plus number"
+input = "0 12345\n"
+output = "12345\n"
+
+[[case]]
+name = "number plus zero"
+input = "12345 0\n"
+output = "12345\n"
+
+[[case]]
+name = "short plus long"
+input = "1 99999\n"
+output = "100000\n"
+
+[[case]]
+name = "long plus short"
+input = "99999 1\n"
+output = "100000\n"
+
+[[case]]
+name = "different lengths no carry"
+input = "1000 23\n"
+output = "1023\n"
+
+[[case]]
+name = "60 digits mixed"
+input = "123456789012345678901234567890123456789012345678901234567890 987654321098765432109876543210987654321098765432109876543210\n"
+output = "1111111110111111111011111111101111111110111111111011111111100\n"
+
+[[case]]
+name = "60 nines plus 60 nines"
+input = "999999999999999999999999999999999999999999999999999999999999 999999999999999999999999999999999999999999999999999999999999\n"
+output = "1999999999999999999999999999999999999999999999999999999999998\n"
+
+[[case]]
+name = "60 nines plus 1 (61-digit result)"
+input = "999999999999999999999999999999999999999999999999999999999999 1\n"
+output = "1000000000000000000000000000000000000000000000000000000000000\n"
+
+[[case]]
+name = "1 plus 60 nines"
+input = "1 999999999999999999999999999999999999999999999999999999999999\n"
+output = "1000000000000000000000000000000000000000000000000000000000000\n"
+
+[[case]]
+name = "100 nines plus 1"
+input = "9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 1\n"
+output = "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n"
+
+[[case]]
+name = "terminated by EOF instead of newline"
+input = "123 877"
+output = "1000\n"
+
+[[case]]
+name = "leading zeros in input are not printed"
+input = "007 003\n"
+output = "10\n"
+
+[[case]]
+name = "all-zero inputs of different lengths"
+input = "000 0000\n"
+output = "0\n"
+
+[[case]]
+name = "leading zeros, carry into top"
+input = "0099 01\n"
+output = "100\n"
+
+[[case]]
+name = "malformed: only one number then EOF (must not hang)"
+input = "123"
+output = "123\n"
+
+# Fragment tests
+[[case]]
+name = "divmod 17/10"
+code = "[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]"
+tape = [17, 0, 10]
+expect_tape = [0, 17, 3, 7, 1, 0]
+expect_ptr = 0
+
+[[case]]
+name = "divmod 0/10"
+code = "[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]"
+tape = [0, 0, 10]
+expect_tape = [0, 0, 10, 0, 0, 0]
+expect_ptr = 0
+
+[[case]]
+name = "divmod 19/10"
+code = "[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]"
+tape = [19, 0, 10]
+expect_tape = [0, 19, 1, 9, 1, 0]
+expect_ptr = 0
+
+# shift a 0-terminated list with stride 3 one record right, starting at the slot before it
+[[case]]
+name = "shift stride3"
+code = ">>>[>>>]<<<[[->>>+<<<]<<<]"
+tape = [0,0,0, 5,0,0, 6,0,0, 7,0,0, 0]
+expect_tape = [0,0,0, 0,0,0, 5,0,0, 6,0,0, 7]
+expect_ptr = 0

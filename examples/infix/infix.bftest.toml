@@ -1,0 +1,180 @@
+# Tests for infix.bf (and fragments of it). Run: bfdev test infix.bftest.toml
+program = "infix.bf"
+
+[config]
+cells = 16
+
+[[case]]
+name = "single number"
+input = "42\n"
+output = "42\n"
+
+[[case]]
+name = "zero"
+input = "0\n"
+output = "0\n"
+
+[[case]]
+name = "plus"
+input = "2+3\n"
+output = "5\n"
+
+[[case]]
+name = "minus"
+input = "10-4\n"
+output = "6\n"
+
+[[case]]
+name = "times"
+input = "6*7\n"
+output = "42\n"
+
+[[case]]
+name = "precedence: times before plus"
+input = "2+3*4\n"
+output = "14\n"
+
+[[case]]
+name = "precedence: times before minus, on both sides"
+input = "2*3+4*5-6*7+100\n"
+output = "84\n"
+
+[[case]]
+name = "left associative minus"
+input = "10-3-2\n"
+output = "5\n"
+
+[[case]]
+name = "minus then plus is left to right"
+input = "10-3+2\n"
+output = "9\n"
+
+[[case]]
+name = "parentheses change the order"
+input = "2+3*(4-1)\n"
+output = "11\n"
+
+[[case]]
+name = "parenthesised factors multiply"
+input = "(1+2)*(3+4)\n"
+output = "21\n"
+
+[[case]]
+name = "nested parentheses"
+input = "((2+3)*(4-(1+1)))*10-(7)\n"
+output = "93\n"
+
+[[case]]
+name = "redundant parentheses"
+input = "((((7))))\n"
+output = "7\n"
+
+[[case]]
+name = "ten levels deep"
+input = "((((((((((1+2))))))))))*3\n"
+output = "9\n"
+
+[[case]]
+name = "ten levels, an operator at each level"
+input = "1+(2*(3+(4*(5-(6-(7*(8-(9-(1+(2*3))))))))))\n"
+output = "335\n"
+
+[[case]]
+name = "largest value as a literal"
+input = "65535\n"
+output = "65535\n"
+
+[[case]]
+name = "largest value as a product"
+input = "255*257\n"
+output = "65535\n"
+
+[[case]]
+name = "internal zeros"
+input = "10000+203\n"
+output = "10203\n"
+
+[[case]]
+name = "result 1000 (trailing zeros)"
+input = "8*125\n"
+output = "1000\n"
+
+[[case]]
+name = "leading zeros in a number"
+input = "007*3\n"
+output = "21\n"
+
+[[case]]
+name = "subtracting to zero"
+input = "(5-5)*9+0\n"
+output = "0\n"
+
+[[case]]
+name = "ends at EOF instead of a newline"
+input = "12*12"
+output = "144\n"
+
+[[case]]
+name = "100 characters"
+input_file = "long100.txt"
+output = "12345\n"
+
+[[case]]
+name = "unmatched close paren is caught by the pop assertion (no parent frame)"
+input = "1+2)\n"
+expect_error = "assert_failed"
+
+# ---- fragments ----
+
+[[case]]
+name = "fragment: multiply T*F into T (start at F)"
+code = "[-<[->>+>+<<<]>>>[-<<<+>>>]<<]<[-]>>[-<<+>>]"
+tape = [255, 257]
+ptr = 1
+expect_tape = [65535, 0, 0, 0]
+expect_ptr = 2
+
+[[case]]
+name = "fragment: multiply by zero"
+code = "[-<[->>+>+<<<]>>>[-<<<+>>>]<<]<[-]>>[-<<+>>]"
+tape = [1234, 0]
+ptr = 1
+expect_tape = [0, 0, 0, 0]
+
+[[case]]
+name = "fragment: digit appended to F (fD holds d+1)"
+code = "[-<<<<<[->>++++++++++<<]>>[-<<+>>]>>>[-<<<<<+>>>>>]]"
+tape = [0, 0, 0, 0, 6553, 0, 0, 0, 0, 6]
+ptr = 9
+expect_tape = [0, 0, 0, 0, 65535, 0, 0, 0, 0, 0]
+expect_ptr = 9
+
+[[case]]
+name = "fragment: finalize S - T when sub is set"
+code = "[-<<<<<+<<<<[->[-<<->>]>>>-<<<<]>>>>[-<<<[-<<+>>]>>>]>>>>>]"
+tape = [1, 100, 1, 58, 0, 0, 0, 0, 0, 0, 0, 1]
+ptr = 11
+expect_tape = [1, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+rest_zero = true
+
+[[case]]
+name = "fragment: finalize S + T"
+code = "[-<<<<<+<<<<[->[-<<->>]>>>-<<<<]>>>>[-<<<[-<<+>>]>>>]>>>>>]"
+tape = [1, 100, 0, 58, 0, 0, 0, 0, 0, 0, 0, 1]
+ptr = 11
+expect_tape = [1, 158, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+rest_zero = true
+
+[[case]]
+name = "fragment: decimal printer, 0"
+program = "print16.bf"
+tape = [0, 0]
+output = "0\n"
+
+[[case]]
+name = "fragment: decimal printer, 60001"
+program = "print16.bf"
+tape = [0, 60001]
+output = "60001\n"
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 0]
+expect_ptr = 0

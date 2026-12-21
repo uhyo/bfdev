@@ -1,0 +1,7 @@
+# Tests for sum-buggy.bf. Run with: bfdev test examples/sum-buggy
+program = "sum-buggy.bf"
+
+[[case]]
+name = "sum-buggy fails its own assertion"
+input = "34"
+expect_error = "assert_failed"
