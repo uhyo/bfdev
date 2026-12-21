@@ -96,6 +96,9 @@ struct View {
     /// Show tape cells START:END (inclusive).
     #[arg(long)]
     window: Option<String>,
+    /// In text output, list every {layout} name, not only fixed names and those of the latest mark.
+    #[arg(long)]
+    all_names: bool,
 }
 
 #[derive(Subcommand)]
@@ -344,6 +347,7 @@ fn setup(p: &Program, sem: &Sem, io: &Io, json: bool) -> Machine {
 }
 
 fn window(view: &View, json: bool) -> Window {
+    snapshot::ALL_NAMES.store(view.all_names, std::sync::atomic::Ordering::Relaxed);
     Window::parse(view.around, view.window.as_deref()).unwrap_or_else(|e| die(json, 2, &e))
 }
 
@@ -522,6 +526,25 @@ struct Stop {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Why `debug` stopped nowhere before the program ended, if it did not.
+fn missed(breaks: &[String], when: &[String], hits: u64, hit: u64, none_shown: bool) -> Option<String> {
+    if !none_shown || (breaks.is_empty() && when.is_empty()) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if hits == 0 {
+        if !breaks.is_empty() {
+            parts.push(format!("never reached --break {}", breaks.join(", ")));
+        }
+        if !when.is_empty() {
+            parts.push(format!("--when {} never became true", when.join(", ")));
+        }
+    } else {
+        parts.push(format!("stopped {hits} time(s), fewer than --hit {hit}"));
+    }
+    Some(parts.join("; "))
+}
+
 fn cmd_debug(
     file: &PathBuf,
     sem: &Sem,
@@ -549,11 +572,11 @@ fn cmd_debug(
     let markers = !no_markers;
     let stops = stops.max(1);
     let mut snaps = Vec::new();
-    let mut hits = 0u64;
+    let hits = std::cell::Cell::new(0u64);
     let mut end_fault: Option<Fault> = None;
-    let mut record = |m: &Machine, pc: Option<usize>, st: Stop, snaps: &mut Vec<_>| -> bool {
-        hits += 1;
-        if hits >= hit {
+    let record = |m: &Machine, pc: Option<usize>, st: Stop, snaps: &mut Vec<_>| -> bool {
+        hits.set(hits.get() + 1);
+        if hits.get() >= hit {
             snaps.push(snapshot(&p, m, pc, st.reason, st.detail, None, win));
         }
         snaps.len() >= stops
@@ -584,7 +607,8 @@ fn cmd_debug(
                     }
                 }
                 Halt::End => {
-                    snaps.push(snapshot(&p, &m, None, "halt", None, None, win));
+                    let detail = missed(breaks, &[], hits.get(), hit, snaps.is_empty());
+                    snaps.push(snapshot(&p, &m, None, "halt", detail, None, win));
                     break;
                 }
                 Halt::Fault(f) => {
@@ -652,7 +676,9 @@ fn cmd_debug(
             }
             match step::step(&p, &mut m, &mut pc) {
                 Ok(step::Ev::Done) => {
-                    let detail = until_step.filter(|_| !step_fired).map(|s| format!("program ended before step {s}"));
+                    let mut notes: Vec<String> = until_step.filter(|_| !step_fired).map(|s| format!("program ended before step {s}")).into_iter().collect();
+                    notes.extend(missed(breaks, when, hits.get(), hit, snaps.is_empty()));
+                    let detail = if notes.is_empty() { None } else { Some(notes.join("; ")) };
                     snaps.push(snapshot(&p, &m, None, "halt", detail, None, win));
                     break;
                 }
@@ -806,7 +832,7 @@ fn cmd_profile(file: &PathBuf, sem: &Sem, io: &Io, top: usize, json: bool) -> i3
             let steps = inclusive(i);
             let own = steps - child_steps[i];
             loops.push(json!({
-                "line": p.ops[i].pos.line, "col": p.ops[i].pos.col, "label": p.loop_label(i),
+                "line": p.ops[i].pos.line, "col": p.ops[i].pos.col, "label": profile_label(&p, i),
                 "entries": entries[i], "iterations": iters[i], "steps": steps, "self_steps": own,
                 "share": share(steps), "self_share": share(own), "depth": p.enclosing(i).len(),
             }));
@@ -862,6 +888,24 @@ fn cmd_profile(file: &PathBuf, sem: &Sem, io: &Io, top: usize, json: bool) -> i3
     code
 }
 
+/// A loop's label, or else "in: <label>" of the nearest enclosing loop that has one.
+fn profile_label(p: &Program, open: usize) -> String {
+    let own = p.loop_label(open);
+    if !own.is_empty() {
+        return own;
+    }
+    for o in p.enclosing(open).into_iter().rev() {
+        if o == open {
+            continue;
+        }
+        let l = p.loop_label(o);
+        if !l.is_empty() {
+            return format!("in: {l}");
+        }
+    }
+    String::new()
+}
+
 fn cmd_test(paths: &[PathBuf], filter: Option<&str>, json: bool) -> i32 {
     let paths = if paths.is_empty() { vec![PathBuf::from(".")] } else { paths.to_vec() };
     let files = testing::collect(&paths);
@@ -915,9 +959,20 @@ fn cmd_strip(file: &PathBuf, keep_lines: bool, keep_markers: bool, json: bool) -
             _ => {}
         }
     }
+    let settings: Vec<String> = p.pragmas.iter().map(|(k, v, _)| format!("{k}={v}")).collect();
     if json {
-        println!("{}", json!({"code": s}));
+        let mut v = json!({"code": s});
+        if !settings.is_empty() {
+            v["dropped_config"] = json!(settings);
+        }
+        println!("{v}");
     } else {
+        if !settings.is_empty() {
+            eprintln!(
+                "note: the program's {{config}} is not in the stripped code; run it with the same settings ({})",
+                settings.join(" ")
+            );
+        }
         println!("{s}");
     }
     EXIT_OK

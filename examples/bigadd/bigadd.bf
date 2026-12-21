@@ -94,7 +94,7 @@
 [-<+<+>>]<<[->>+<<]>                // r copied into off 3; at off 3
 [[-]>>>[-]<<<]                      // r nonzero: s = 0
 >>>                                 // off 6
-[                                   // skip this record
+[{mark Rec}                                   // skip this record
   [-]
   <<<<<<<<<                         // off 6 of previous record
   <<<<<<<<<<<<<<<
@@ -109,7 +109,7 @@
 <<<<<<                              // f of first record to print
 
 // ===== print =====
-[                                   // print loop
+[{mark Out}                                   // print loop
   >>>>>++++++[<++++++++>-]<.        // r plus 48 and print
   <<<<<<<<<<<<<                     // previous f
 ]

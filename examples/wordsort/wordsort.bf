@@ -213,7 +213,7 @@
 [                               // PRINT: while this record holds a word; at its ex lane
 {mark R}{p%119=9}
  >>>>>>                         // slot 0's ch
- [                              // a letter
+ [{mark Ltr}                              // a letter
   >++++++++[-<++++++++++++>]<   // add 96
   .[-]
   >>>>>>>                       // next slot's ch

@@ -65,7 +65,7 @@
 // v is kept as decimal digits d2 d1 d0
 
 >>                                  {p=12}
-[                                   // one round per value v
+[{mark Val}                                   // one round per value v
   -                                 // clear marker
   >                                 // at c_0
   [                                 // each occurrence of v

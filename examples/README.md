@@ -38,5 +38,6 @@ their designs are explained in the header comment of each file.
 ## Adding an example
 
 Put the program and a `NAME.bftest.toml` in a new folder, make `bfdev check`
-report no errors or warnings, and add a row above. Fragment tests of the
-program's routines (`code`, `tape`, `expect_tape`) are welcome.
+report no errors or warnings, and add a row above. Tests of single routines are
+welcome: pick the routine's lines with `from`/`until` and give it a prepared tape
+(`marks`, `tape_at`, `expect_at`), as factorial and primes do.

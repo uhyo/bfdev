@@ -76,7 +76,7 @@
 {p=F+3 c=0}]<   // case body must end at e with e=0
 // shift the frame; pointer at c (F+2)
 {p=F+2 @F+2:F+5=0 z=0 Pu<=1 Po<=1}
->>>>[[-]<<<<+>>>>>]     // if Pu: new N (F+2) = 1; move right by one
+>>>>[{mark Shift}[-]<<<<+>>>>>]     // if Pu: new N (F+2) = 1; move right by one
 >>[[-]<]                // if Po: move left by one
 <<<<<<<<                // now at the new F
 {p>=F-1 p<=F+1 @+2:+8=0}            // new frame is clean except N (1 while inside a number)
@@ -94,5 +94,5 @@
   >[-]>[-]>+>
 ]
 <
-[>++++++[-<++++++++>]<-.[-]<<<<]
+[{mark Digit}>++++++[-<++++++++>]<-.[-]<<<<]
 ++++++++++.[-]

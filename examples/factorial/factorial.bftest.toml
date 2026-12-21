@@ -1,11 +1,9 @@
 # Tests for factorial.bf. Run with: bfdev test factorial.bftest.toml
 #
-# The fragment cases copy code out of factorial.bf (comments removed):
-#   "mul:"  lines 72-112, the multiply walk plus clearing the leftover m, with the
-#           {layout F: ...} line so that its assertions run too
-#   "norm:" lines 93-99, one normalize step (a = a%10, cy += a/10), after a
-#           `{layout F: ...} <<{mark F}>>` prefix so that its assertions have a frame
-# Re-copy them when those lines change.
+# The fragment cases run one part of factorial.bf, picked with `from` and `until`:
+#   "mul:"  the multiply walk plus clearing the leftover m
+#   "norm:" the normalize step after the walk (a = a%10, cy += a/10); `marks` sets
+#           the frame F that the walk would have set
 
 program = "factorial.bf"
 
@@ -64,7 +62,8 @@ output = "1\n"
 
 [[case]]
 name = "mul: 99 x 7 = 693 (a carry grows the number by one digit)"
-code = "{layout F: m=-2 cy=-1 g=0 d=+1 a=+2 z=+3 dv=+4 r=+5 q=+6} [ {mark F} {g=1 d<10 cy<60 m>0 m<=60 @F+2:F+8=0} <[->>>+<<<]> > [- <<<[->>>>+>+<<<<<] >>>>>[-<<<<<+>>>>>] < {p=F+2 a<=m+59 @F+3:F+8=0} >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<< {p=F+2 a<10 @F+3:F+8=0} < {p=F+1}] > >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<< [-<+>] {p=F+2 a=0 d<10 cy<60} <<<<[->>>>>>>>>>+<<<<<<<<<<] >[->>>>>>>>>>+<<<<<<<<<<] >>>>>>>>>>> {p=F+10 m=0 cy=0 @F+8>0 @F+2:F+7=0} <[->>>+>+<<<<]>>>>[-<<<<+>>>>]< {p=F+12 @F+9=@F+12 @F+11<10} [[-]<<[-]+>>]<< {p=F+10 @F-2:F-1=0 @F+2:F+7=0}] {mark G}{@G=0 @G-1=0 @G-2>0 @G+1:G+8=0} <<[-]>>"
+from = "multiply walk: one record per iteration"
+until = "back to the sentinel's g"
 tape = [7,0,1,9,0,0,0,0,0,0, 0,0,1,9]
 ptr = 2
 expect_tape = [0,0,1,3,0,0,0,0,0,0, 0,0,1,9,0,0,0,0,0,0, 0,0,1,6]
@@ -73,7 +72,8 @@ expect_ptr = 32
 
 [[case]]
 name = "mul: 999 x 60 = 59940 (largest multiplier, carry of 59)"
-code = "{layout F: m=-2 cy=-1 g=0 d=+1 a=+2 z=+3 dv=+4 r=+5 q=+6} [ {mark F} {g=1 d<10 cy<60 m>0 m<=60 @F+2:F+8=0} <[->>>+<<<]> > [- <<<[->>>>+>+<<<<<] >>>>>[-<<<<<+>>>>>] < {p=F+2 a<=m+59 @F+3:F+8=0} >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<< {p=F+2 a<10 @F+3:F+8=0} < {p=F+1}] > >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<< [-<+>] {p=F+2 a=0 d<10 cy<60} <<<<[->>>>>>>>>>+<<<<<<<<<<] >[->>>>>>>>>>+<<<<<<<<<<] >>>>>>>>>>> {p=F+10 m=0 cy=0 @F+8>0 @F+2:F+7=0} <[->>>+>+<<<<]>>>>[-<<<<+>>>>]< {p=F+12 @F+9=@F+12 @F+11<10} [[-]<<[-]+>>]<< {p=F+10 @F-2:F-1=0 @F+2:F+7=0}] {mark G}{@G=0 @G-1=0 @G-2>0 @G+1:G+8=0} <<[-]>>"
+from = "multiply walk: one record per iteration"
+until = "back to the sentinel's g"
 tape = [60,0,1,9,0,0,0,0,0,0, 0,0,1,9,0,0,0,0,0,0, 0,0,1,9]
 ptr = 2
 expect_tape = [0,0,1,0,0,0,0,0,0,0, 0,0,1,4,0,0,0,0,0,0, 0,0,1,9,0,0,0,0,0,0, 0,0,1,9,0,0,0,0,0,0, 0,0,1,5]
@@ -82,7 +82,8 @@ expect_ptr = 52
 
 [[case]]
 name = "mul: 5 x 1 = 5 (no carry, no growth)"
-code = "{layout F: m=-2 cy=-1 g=0 d=+1 a=+2 z=+3 dv=+4 r=+5 q=+6} [ {mark F} {g=1 d<10 cy<60 m>0 m<=60 @F+2:F+8=0} <[->>>+<<<]> > [- <<<[->>>>+>+<<<<<] >>>>>[-<<<<<+>>>>>] < {p=F+2 a<=m+59 @F+3:F+8=0} >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<< {p=F+2 a<10 @F+3:F+8=0} < {p=F+1}] > >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<< [-<+>] {p=F+2 a=0 d<10 cy<60} <<<<[->>>>>>>>>>+<<<<<<<<<<] >[->>>>>>>>>>+<<<<<<<<<<] >>>>>>>>>>> {p=F+10 m=0 cy=0 @F+8>0 @F+2:F+7=0} <[->>>+>+<<<<]>>>>[-<<<<+>>>>]< {p=F+12 @F+9=@F+12 @F+11<10} [[-]<<[-]+>>]<< {p=F+10 @F-2:F-1=0 @F+2:F+7=0}] {mark G}{@G=0 @G-1=0 @G-2>0 @G+1:G+8=0} <<[-]>>"
+from = "multiply walk: one record per iteration"
+until = "back to the sentinel's g"
 tape = [1,0,1,5]
 ptr = 2
 expect_tape = [0,0,1,5]
@@ -91,7 +92,8 @@ expect_ptr = 12
 
 [[case]]
 name = "mul: 105 x 2 = 210 (zero digit in the middle)"
-code = "{layout F: m=-2 cy=-1 g=0 d=+1 a=+2 z=+3 dv=+4 r=+5 q=+6} [ {mark F} {g=1 d<10 cy<60 m>0 m<=60 @F+2:F+8=0} <[->>>+<<<]> > [- <<<[->>>>+>+<<<<<] >>>>>[-<<<<<+>>>>>] < {p=F+2 a<=m+59 @F+3:F+8=0} >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<< {p=F+2 a<10 @F+3:F+8=0} < {p=F+1}] > >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<< [-<+>] {p=F+2 a=0 d<10 cy<60} <<<<[->>>>>>>>>>+<<<<<<<<<<] >[->>>>>>>>>>+<<<<<<<<<<] >>>>>>>>>>> {p=F+10 m=0 cy=0 @F+8>0 @F+2:F+7=0} <[->>>+>+<<<<]>>>>[-<<<<+>>>>]< {p=F+12 @F+9=@F+12 @F+11<10} [[-]<<[-]+>>]<< {p=F+10 @F-2:F-1=0 @F+2:F+7=0}] {mark G}{@G=0 @G-1=0 @G-2>0 @G+1:G+8=0} <<[-]>>"
+from = "multiply walk: one record per iteration"
+until = "back to the sentinel's g"
 tape = [2,0,1,5,0,0,0,0,0,0, 0,0,1,0,0,0,0,0,0,0, 0,0,1,1]
 ptr = 2
 expect_tape = [0,0,1,0,0,0,0,0,0,0, 0,0,1,1,0,0,0,0,0,0, 0,0,1,2]
@@ -99,31 +101,37 @@ rest_zero = true
 expect_ptr = 32
 
 # ---- fragment: one normalize step ----------------------------------------------
-# cy at @0 and a at @3 (record offsets -1 and +2).
+# F at @1, so cy is @0, d is @2 (where the region starts) and a is @3.
 
 [[case]]
 name = "norm: a = 128 with cy = 5 gives a = 8, cy = 17"
-code = "{layout F: m=-2 cy=-1 g=0 d=+1 a=+2 z=+3 dv=+4 r=+5 q=+6} <<{mark F}>> >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<<"
+from = "at a: normalize once more"
+until = "// d = a"
+marks = { F = 1 }
 tape = [5,0,0,128]
-ptr = 3
+ptr = 2
 expect_tape = [17,0,0,8]
 rest_zero = true
 expect_ptr = 3
 
 [[case]]
 name = "norm: a = 7 stays, cy unchanged"
-code = "{layout F: m=-2 cy=-1 g=0 d=+1 a=+2 z=+3 dv=+4 r=+5 q=+6} <<{mark F}>> >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<<"
+from = "at a: normalize once more"
+until = "// d = a"
+marks = { F = 1 }
 tape = [3,0,0,7]
-ptr = 3
+ptr = 2
 expect_tape = [3,0,0,7]
 rest_zero = true
 expect_ptr = 3
 
 [[case]]
 name = "norm: a = 0"
-code = "{layout F: m=-2 cy=-1 g=0 d=+1 a=+2 z=+3 dv=+4 r=+5 q=+6} <<{mark F}>> >>++++++++++<< [->+>-[>+>>]>[+[-<+>]>+>>]{p=F+8}<<<<<<] {z=r+q*10 dv+r=10} >[-]>[-] >[-<<<+>>>] >[-<<<<<<<+>>>>>>>] <<<<"
+from = "at a: normalize once more"
+until = "// d = a"
+marks = { F = 1 }
 tape = [0,0,0,0]
-ptr = 3
+ptr = 2
 expect_tape = [0,0,0,0]
 rest_zero = true
 expect_ptr = 3

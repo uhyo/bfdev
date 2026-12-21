@@ -87,6 +87,22 @@ struct Walker<'a> {
     loops: Vec<LoopInfo>,
 }
 
+/// `p`, `p+k`, `k+p`, `p-k` -> k
+fn ptr_plus_const(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Ptr => Some(0),
+        Expr::Bin(BinOp::Add, a, b) => match (a.as_ref(), b.constant(), a.constant(), b.as_ref()) {
+            (Expr::Ptr, Some(k), _, _) | (_, _, Some(k), Expr::Ptr) => Some(k),
+            _ => None,
+        },
+        Expr::Bin(BinOp::Sub, a, b) => match (a.as_ref(), b.constant()) {
+            (Expr::Ptr, Some(k)) => Some(-k),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl Walker<'_> {
     fn fresh(&mut self, name: String) -> Sp {
         self.syms.push(name);
@@ -140,6 +156,7 @@ impl Walker<'_> {
                     let entry = if s == Sp::Unknown { self.fresh(lname.clone()) } else { s };
                     let saved = self.marks.clone();
                     let end = self.walk(i + 1, close, entry, false, diag);
+                    let end_marks = std::mem::take(&mut self.marks);
                     let balanced = end == entry;
                     if record {
                         self.marks = saved.clone();
@@ -160,11 +177,38 @@ impl Walker<'_> {
                             self.loops[idx].net = e.diff(start);
                         }
                         self.before[close] = self.show(e);
+                        if let Some(net) = self.loops[idx].net.filter(|n| *n != 0) {
+                            let body = &self.p.ops[i + 1..close];
+                            let changes = body.iter().any(|o| matches!(o.kind, OpKind::Cmd(Cmd::Inc | Cmd::Dec | Cmd::In)));
+                            let annotated = body.iter().any(|o| matches!(o.kind, OpKind::Assert(_)));
+                            // Moves in both directions at the body's own level: the body
+                            // looks like it means to come back (a copy or a transfer).
+                            let (mut right, mut left) = (false, false);
+                            let mut j = i + 1;
+                            while j < close {
+                                match self.p.ops[j].kind {
+                                    OpKind::Cmd(Cmd::Right) => right = true,
+                                    OpKind::Cmd(Cmd::Left) => left = true,
+                                    OpKind::Cmd(Cmd::Open) => j = self.p.jump[j] as usize,
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                            if changes && !annotated && right && left {
+                                self.diags.push(Diag::new(
+                                    Severity::Warning,
+                                    "moving-loop",
+                                    self.p.ops[i].pos,
+                                    format!(
+                                        "this loop moves right and left but ends {net:+} from where it started each time; if that is intended, put an assertion such as {{p=...}} inside it, otherwise a `<` or `>` is miscounted"
+                                    ),
+                                ));
+                            }
+                        }
                     }
-                    if !balanced {
-                        // Marks set inside an unbalanced loop are not reliable afterwards.
-                        self.marks = saved;
-                    }
+                    // The body may run any number of times (or none), so after the loop
+                    // only marks that the body leaves unchanged are still known.
+                    self.marks = saved.into_iter().filter(|(k, v)| end_marks.get(k) == Some(v)).collect();
                     s = if balanced { entry } else { Sp::Unknown };
                     if record {
                         self.after[close] = self.show(s);
@@ -189,6 +233,19 @@ impl Walker<'_> {
                                 Sp::Unknown
                             };
                             if expected == Sp::Unknown {
+                                if let (true, Sp::Unknown, Some((n, _))) = (diag && record, s, c.rhs.name_plus_const()) {
+                                    if !self.layout.contains(n) {
+                                        self.diags.push(Diag::new(
+                                            Severity::Info,
+                                            "unanchored",
+                                            self.p.ops[i].pos,
+                                            format!(
+                                                "`{}` does not set the static position here: mark {n} is not known at this point (it is set inside a loop, or only on some paths)",
+                                                c.text
+                                            ),
+                                        ));
+                                    }
+                                }
                                 continue;
                             }
                             if diag {
@@ -215,11 +272,26 @@ impl Walker<'_> {
                             }
                         }
                     }
-                    for n in &ann.marks {
-                        if s == Sp::Unknown {
-                            s = self.fresh(n.clone());
+                    for (n, e) in &ann.marks {
+                        let v = match e {
+                            None => s,
+                            Some(e) => {
+                                if let Some(k) = ptr_plus_const(e) {
+                                    s.add(k)
+                                } else if let Some(v) = e.constant() {
+                                    Sp::Known(v)
+                                } else if let Some((m, k)) = e.name_plus_const().filter(|(m, _)| !self.layout.contains(*m)) {
+                                    self.marks.get(m).map(|x| x.add(k)).unwrap_or(Sp::Unknown)
+                                } else {
+                                    Sp::Unknown
+                                }
+                            }
+                        };
+                        let v = if v == Sp::Unknown { self.fresh(n.clone()) } else { v };
+                        if e.is_none() {
+                            s = v;
                         }
-                        self.marks.insert(n.clone(), s);
+                        self.marks.insert(n.clone(), v);
                     }
                 }
                 _ => {}
@@ -307,6 +379,59 @@ pub fn analyze(p: &Program, start_ptr: i64, allow: &[String]) -> Analysis {
         }
     }
 
+    // ---- names and config ----
+    let mut known: HashSet<String> = p.layout.iter().map(|(n, _)| n.clone()).collect();
+    for a in &p.annots {
+        for (n, _) in &a.marks {
+            known.insert(n.clone());
+        }
+    }
+    for (n, addr) in &p.layout {
+        if let crate::source::Base::Name(m) = &addr.base {
+            if !known.contains(m) {
+                diags.push(Diag::new(Severity::Error, "unknown-name", ops.first().map(|o| o.pos).unwrap_or(crate::source::Pos { line: 1, col: 1 }), format!("layout name `{n}` is relative to `{m}`, but no {{mark {m}}} exists")));
+            }
+        }
+    }
+    for (op, a) in ops.iter().filter_map(|o| if let OpKind::Assert(a) = o.kind { Some((o, &p.annots[a as usize])) } else { None }) {
+        let mut used = Vec::new();
+        for c in &a.conds {
+            if let Lhs::Expr(e) = &c.lhs {
+                e.names(&mut used);
+            } else if let Lhs::Range(x, y) = &c.lhs {
+                for ad in [x, y] {
+                    if let crate::source::Base::Name(n) = &ad.base {
+                        used.push(n.clone());
+                    }
+                }
+            }
+            c.rhs.names(&mut used);
+        }
+        for (_, e) in &a.marks {
+            if let Some(e) = e {
+                e.names(&mut used);
+            }
+        }
+        for n in used {
+            if !known.contains(&n) {
+                diags.push(Diag::new(
+                    Severity::Error,
+                    "unknown-name",
+                    op.pos,
+                    format!("`{n}` is neither a {{layout}} name nor set by any {{mark}}"),
+                ));
+            }
+        }
+    }
+    {
+        let mut cfg = crate::machine::Config::default();
+        for (k, v, pos) in &p.pragmas {
+            if let Err(e) = cfg.set(k, v) {
+                diags.push(Diag::new(Severity::Error, "bad-config", *pos, e));
+            }
+        }
+    }
+
     // ---- static pointer positions ----
     let mut w = Walker {
         p,
@@ -319,7 +444,17 @@ pub fn analyze(p: &Program, start_ptr: i64, allow: &[String]) -> Analysis {
         loops: Vec::new(),
     };
     w.walk(0, n, Sp::Known(start_ptr), true, true);
-    diags.append(&mut w.diags);
+    // One pointer mismatch can be seen from several loop contexts; keep the
+    // last report (it is the innermost, relative one).
+    let mut seen = HashSet::new();
+    let mut own: Vec<Diag> = Vec::new();
+    for d in w.diags.into_iter().rev() {
+        if d.code != "pointer-mismatch" || seen.insert((d.line, d.col)) {
+            own.push(d);
+        }
+    }
+    own.reverse();
+    diags.extend(own);
 
     let mut first: Vec<Option<usize>> = vec![None; p.lines.len()];
     let mut last: Vec<Option<usize>> = vec![None; p.lines.len()];

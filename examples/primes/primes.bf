@@ -183,7 +183,7 @@
         -
         <[-<+>>>>+<<<]>>>[-<<<+>>>]     // cnt = pp (via wt)
         <<<<
-        [                               // pp times: carry cnt and pp one record right
+        [{mark Hop}                               // pp times: carry cnt and pp one record right
           -
           [->>>>>>>>>>>>>>>>+<<<<<<<<<<<<<<<<]
           >[->>>>>>>>>>>>>>>>+<<<<<<<<<<<<<<<<]
@@ -202,7 +202,7 @@
       [[-]<<<<<<<<<<<<<<<<]             // clear the trail up to home's rail (0)
       {p=O+8}
       >
-    ]
+    ]                                   // end of the walk
     <<<<<
   {p=O+4 @O+4:O+15=0}]
   // ------------------------------------------------------ go to the next record
