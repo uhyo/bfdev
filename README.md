@@ -45,23 +45,43 @@ looks like punctuation inside prose (`Hello, world.` runs `,` and `.`), and when
 
 ### Assertions
 
-Inside `{...}`, write one or more comparisons separated by spaces:
+Inside `{...}`, write one or more comparisons separated by spaces or commas. Each
+side is an integer expression:
 
-| Left side | Meaning |
+| Term | Meaning |
 | --- | --- |
 | `p` | pointer position |
-| `p%N` | pointer position modulo N (for fixed-size records: `{p%9=0}`) |
 | `c` | current cell |
 | `@N` | cell N |
 | `@+N`, `@-N` | the cell N to the right / left of the pointer |
 | `@F+N` | the cell N to the right of mark `F` |
-| `name` or `@name` | a cell named in `{layout}` |
-| `@A:B` | every cell from A to B, each written as above (`@5:9`, `@+1:+8`, `@F+1:F+8`) |
+| `name` | the value of a cell named in `{layout}` (or `@name`) |
+| `F` | the position recorded by `{mark F}` (when `F` is not a layout name) |
 | `steps`, `out` | steps so far, output bytes so far |
+| `12`, `0x1f`, `'A'`, `'\n'` | constants |
 
-Operators are `=` (or `==`), `!=`, `<`, `<=`, `>`, `>=`. Values are integers, `0x..`,
-character literals like `'A'` and `'\n'`, or a mark plus an offset (`p=F+3`).
-Examples: `{p=4}`, `{c<10 @5:9=0}`, `{assert c!=','}`, `{p=F+2 @+1:+6=0}`.
+Combine terms with `+ - * / %` and parentheses (`/` and `%` round toward minus
+infinity, so `p%9` is never negative). `@F+3` is the cell at F+3; write `(@F)+3` to add
+3 to the cell at F.
+
+Operators are `=` (or `==`), `!=`, `<`, `<=`, `>`, `>=`. As a special left side,
+`@A:B` checks every cell from A to B, each written as above (`@5:9`, `@+1:+8`,
+`@F+1:F+8`).
+
+Examples:
+
+```bf
+{p=4}                       // the pointer is at cell 4
+{c<10 @5:9=0}               // the cell is a digit and cells 5..9 are clear
+{assert c!=','}
+{p=F+2 @+1:+6=0}            // relative to a mark
+{p%9=0}                     // on a 9-cell record boundary
+{op + cl <= 1}              // at most one of two flags is set
+{@1 = @4*10 + @3}           // n = 10*(n/10) + n%10 after a divmod
+```
+
+When an assertion fails, the message shows both sides and the cells it read, e.g.
+`left side is 42; right side is 46; @1=42 @4=4 @3=6`.
 
 `{p=N}` and `{p=F+N}` also tell the static analysis where the pointer is. After a scan
 loop such as `[>]` the absolute position is unknown; an assertion re-anchors it.
@@ -150,6 +170,7 @@ bfdev debug prog.bf -i "42" --break 12:5 --hit 3    # third time
 bfdev debug prog.bf -i "42" --break 12 --stops 5    # the first five stops, one dump each
 bfdev debug prog.bf --until-step 1000000            # exactly after 1,000,000 commands
 bfdev debug prog.bf --when "@7>200" --when "p>=40"  # when a condition becomes true
+bfdev debug prog.bf --when "sum + carry > 9"         # conditions use the same expressions
 bfdev debug prog.bf --break "PLUS case"             # lines whose // comment contains the text
 ```
 

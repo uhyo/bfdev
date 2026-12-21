@@ -114,37 +114,101 @@ pub struct Addr {
     pub off: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+/// An integer expression inside an annotation or a `--when` condition.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Lhs {
+pub enum Expr {
+    Int(i64),
     /// `p`: pointer position
     Ptr,
-    /// `p%N`: pointer position modulo N
-    PtrMod(i64),
     /// `c`: current cell
     Cell,
-    /// `@N`, `@+1`, `@F+3`, `name`: one cell
-    At(Addr),
-    /// `@N:M`, `@+1:+8`, `@F+1:F+8`: every cell in the range
-    Range(Addr, Addr),
     /// `steps`
     Steps,
     /// `out`: number of output bytes so far
-    OutLen,
+    Out,
+    /// `@N`, `@+1`, `@F+3`, `@name`: the value of one cell
+    At(Addr),
+    /// A bare name: the value of a `{layout}` cell, or else the position of a `{mark}`.
+    Name(String),
+    Neg(Box<Expr>),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
 }
 
-/// Right-hand side of a comparison.
+impl Expr {
+    /// The value if the expression has no variables.
+    pub fn constant(&self) -> Option<i64> {
+        match self {
+            Expr::Int(v) => Some(*v),
+            Expr::Neg(e) => e.constant()?.checked_neg(),
+            Expr::Bin(op, a, b) => op.apply(a.constant()?, b.constant()?).ok(),
+            _ => None,
+        }
+    }
+
+    /// `NAME`, `NAME+k`, `k+NAME`, `NAME-k` (k constant) -> (NAME, k).
+    pub fn name_plus_const(&self) -> Option<(&str, i64)> {
+        match self {
+            Expr::Name(n) => Some((n, 0)),
+            Expr::Bin(BinOp::Add, a, b) => match (a.as_ref(), b.constant()) {
+                (Expr::Name(n), Some(k)) => Some((n, k)),
+                _ => match (a.constant(), b.as_ref()) {
+                    (Some(k), Expr::Name(n)) => Some((n, k)),
+                    _ => None,
+                },
+            },
+            Expr::Bin(BinOp::Sub, a, b) => match (a.as_ref(), b.constant()) {
+                (Expr::Name(n), Some(k)) => Some((n, -k)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl BinOp {
+    pub fn apply(self, a: i64, b: i64) -> Result<i64, String> {
+        let r = match self {
+            BinOp::Add => a.checked_add(b),
+            BinOp::Sub => a.checked_sub(b),
+            BinOp::Mul => a.checked_mul(b),
+            BinOp::Div => {
+                if b == 0 {
+                    return Err("division by zero".into());
+                }
+                a.checked_div_euclid(b)
+            }
+            BinOp::Mod => {
+                if b == 0 {
+                    return Err("modulo by zero".into());
+                }
+                a.checked_rem_euclid(b)
+            }
+        };
+        r.ok_or_else(|| "arithmetic overflow".into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Rhs {
-    Int(i64),
-    /// `F+3`: the position recorded by `{mark F}`, plus an offset
-    Mark(String, i64),
+pub enum Lhs {
+    /// `@N:M`, `@+1:+8`, `@F+1:F+8`: every cell in the range
+    Range(Addr, Addr),
+    Expr(Expr),
 }
 
 #[derive(Clone, Debug)]
 pub struct Cond {
     pub lhs: Lhs,
     pub op: CmpOp,
-    pub rhs: Rhs,
+    pub rhs: Expr,
     pub text: String,
 }
 
@@ -214,11 +278,14 @@ pub enum Annotated {
 }
 
 fn tokenize(s: &str) -> Vec<String> {
-    // Split on whitespace and commas, but keep 'x' character literals intact.
-    let mut out = Vec::new();
+    // Split on whitespace and commas, but keep 'x' character literals and
+    // parenthesised parts intact, and join pieces around operators so that
+    // `a + b <= 1` is one condition.
+    let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
     let mut escaped = false;
+    let mut depth = 0i32;
     for c in s.chars() {
         if in_quote {
             cur.push(c);
@@ -231,21 +298,48 @@ fn tokenize(s: &str) -> Vec<String> {
             }
             continue;
         }
-        if c == '\'' {
-            in_quote = true;
-            cur.push(c);
-        } else if c.is_whitespace() || c == ',' {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+        match c {
+            '\'' => {
+                in_quote = true;
+                cur.push(c);
             }
-        } else {
-            cur.push(c);
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            c if (c.is_whitespace() || c == ',') && depth <= 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c if c.is_whitespace() => {}
+            _ => cur.push(c),
         }
     }
     if !cur.is_empty() {
         out.push(cur);
     }
-    out
+    const OPS: &str = "+-*/%=<>!";
+    let mut merged: Vec<String> = Vec::new();
+    for t in out {
+        let has_cmp = |x: &str| x.contains(['=', '<', '>']);
+        let join = merged.last().is_some_and(|prev: &String| {
+            let prev_ends_op = prev.ends_with(|c| OPS.contains(c));
+            let starts_op = t.starts_with(|c| OPS.contains(c));
+            let starts_sign = t.starts_with(['+', '-']);
+            prev_ends_op || (starts_op && !(starts_sign && has_cmp(&t) && has_cmp(prev)))
+        });
+        if join {
+            merged.last_mut().unwrap().push_str(&t);
+        } else {
+            merged.push(t);
+        }
+    }
+    merged
 }
 
 fn is_ident(s: &str) -> bool {
@@ -319,32 +413,223 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     Ok(Annotated::Assert(conds, marks))
 }
 
+/// Find the comparison operator outside parentheses and quotes.
+fn find_cmp(s: &str) -> Result<(usize, usize, CmpOp), String> {
+    let b = s.as_bytes();
+    let (mut depth, mut quote) = (0i32, false);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if quote {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'\'' {
+                quote = false;
+            }
+        } else {
+            match c {
+                b'\'' => quote = true,
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'=' | b'!' | b'<' | b'>' if depth == 0 => {
+                    let two = b.get(i + 1) == Some(&b'=');
+                    let op = match (c, two) {
+                        (b'=', true) => CmpOp::Eq,
+                        (b'=', false) => CmpOp::Eq,
+                        (b'!', true) => CmpOp::Ne,
+                        (b'<', true) => CmpOp::Le,
+                        (b'<', false) => CmpOp::Lt,
+                        (b'>', true) => CmpOp::Ge,
+                        (b'>', false) => CmpOp::Gt,
+                        _ => return Err(format!("`{s}`: `!` must be followed by `=`")),
+                    };
+                    return Ok((i, if two { 2 } else { 1 }, op));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    Err(format!("`{s}`: expected a comparison such as p=3, c!=0, a+b<=1 or p=F+2"))
+}
+
 pub fn parse_cond(s: &str) -> Result<Cond, String> {
     let s = s.trim();
-    let k = s
-        .find(['=', '!', '<', '>'])
-        .ok_or_else(|| format!("`{s}`: expected a comparison such as p=3, c!=0, @+1=0 or p=F+2"))?;
-    let (l, r) = s.split_at(k);
-    let (op, rest) = if let Some(x) = r.strip_prefix("==") {
-        (CmpOp::Eq, x)
-    } else if let Some(x) = r.strip_prefix("!=") {
-        (CmpOp::Ne, x)
-    } else if let Some(x) = r.strip_prefix("<=") {
-        (CmpOp::Le, x)
-    } else if let Some(x) = r.strip_prefix(">=") {
-        (CmpOp::Ge, x)
-    } else if let Some(x) = r.strip_prefix('=') {
-        (CmpOp::Eq, x)
-    } else if let Some(x) = r.strip_prefix('<') {
-        (CmpOp::Lt, x)
-    } else if let Some(x) = r.strip_prefix('>') {
-        (CmpOp::Gt, x)
-    } else {
+    let (k, len, op) = find_cmp(s)?;
+    let (l, r) = (s[..k].trim(), s[k + len..].trim());
+    if r.starts_with(['=', '<', '>', '!']) {
         return Err(format!("`{s}`: bad operator"));
+    }
+    let lhs = match l.strip_prefix('@') {
+        Some(b) if b.contains(':') && !b.contains(['(', ')', '*', '/', '%']) => {
+            let (a, c) = b.split_once(':').unwrap();
+            let (a, c) = (parse_addr(a).map_err(|e| format!("`{s}`: {e}"))?, parse_addr(c).map_err(|e| format!("`{s}`: {e}"))?);
+            if a.base == c.base && a.off > c.off {
+                return Err(format!("`{s}`: range start is after range end"));
+            }
+            Lhs::Range(a, c)
+        }
+        _ => Lhs::Expr(parse_expr(l).map_err(|e| format!("`{s}`: {e}"))?),
     };
-    let lhs = parse_lhs(l.trim()).map_err(|e| format!("`{s}`: {e}"))?;
-    let rhs = parse_rhs(rest.trim()).map_err(|e| format!("`{s}`: {e}"))?;
+    let rhs = parse_expr(r).map_err(|e| format!("`{s}`: {e}"))?;
     Ok(Cond { lhs, op, rhs, text: s.to_string() })
+}
+
+pub fn parse_expr(s: &str) -> Result<Expr, String> {
+    let chars: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.is_empty() {
+        return Err("missing value".into());
+    }
+    let mut p = ExprParser { c: chars, i: 0 };
+    let e = p.sum()?;
+    if p.i < p.c.len() {
+        let rest: String = p.c[p.i..].iter().collect();
+        return Err(format!("unexpected `{rest}`"));
+    }
+    Ok(e)
+}
+
+struct ExprParser {
+    c: Vec<char>,
+    i: usize,
+}
+
+impl ExprParser {
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.i).copied()
+    }
+
+    fn sum(&mut self) -> Result<Expr, String> {
+        let mut e = self.product()?;
+        while let Some(op @ ('+' | '-')) = self.peek() {
+            self.i += 1;
+            let r = self.product()?;
+            e = Expr::Bin(if op == '+' { BinOp::Add } else { BinOp::Sub }, Box::new(e), Box::new(r));
+        }
+        Ok(e)
+    }
+
+    fn product(&mut self) -> Result<Expr, String> {
+        let mut e = self.unary()?;
+        while let Some(op @ ('*' | '/' | '%')) = self.peek() {
+            self.i += 1;
+            let r = self.unary()?;
+            let op = match op {
+                '*' => BinOp::Mul,
+                '/' => BinOp::Div,
+                _ => BinOp::Mod,
+            };
+            e = Expr::Bin(op, Box::new(e), Box::new(r));
+        }
+        Ok(e)
+    }
+
+    fn unary(&mut self) -> Result<Expr, String> {
+        if self.peek() == Some('-') {
+            self.i += 1;
+            return Ok(Expr::Neg(Box::new(self.unary()?)));
+        }
+        if self.peek() == Some('+') {
+            self.i += 1;
+        }
+        self.atom()
+    }
+
+    fn word(&mut self) -> String {
+        let start = self.i;
+        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            self.i += 1;
+        }
+        self.c[start..self.i].iter().collect()
+    }
+
+    fn number(&mut self) -> Result<i64, String> {
+        let w = self.word();
+        let v = if let Some(h) = w.strip_prefix("0x") { i64::from_str_radix(h, 16).ok() } else { w.parse::<i64>().ok() };
+        v.ok_or_else(|| format!("`{w}` is not a number"))
+    }
+
+    fn atom(&mut self) -> Result<Expr, String> {
+        match self.peek() {
+            None => Err("missing value".into()),
+            Some('(') => {
+                self.i += 1;
+                let e = self.sum()?;
+                if self.peek() != Some(')') {
+                    return Err("missing `)`".into());
+                }
+                self.i += 1;
+                Ok(e)
+            }
+            Some('\'') => {
+                let start = self.i;
+                self.i += 1;
+                while self.peek().is_some_and(|c| c != '\'') {
+                    if self.peek() == Some('\\') {
+                        self.i += 1;
+                    }
+                    self.i += 1;
+                }
+                if self.peek() != Some('\'') {
+                    return Err("unterminated character literal".into());
+                }
+                self.i += 1;
+                let lit: String = self.c[start..self.i].iter().collect();
+                char_literal(&lit).map(Expr::Int)
+            }
+            Some('@') => {
+                self.i += 1;
+                // @+3, @-2, @5, @F, @F+3, @F-1
+                let start = self.i;
+                if self.peek().is_some_and(|c| c == '+' || c == '-') {
+                    self.i += 1;
+                }
+                let first = self.word();
+                if first.is_empty() {
+                    return Err("`@` must be followed by a cell address".into());
+                }
+                if !first.starts_with(|c: char| c.is_ascii_digit()) && matches!(self.peek(), Some('+' | '-')) {
+                    // offset of a named address: only when followed by digits
+                    let save = self.i;
+                    self.i += 1;
+                    let n = self.word();
+                    if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+                        self.i = save;
+                    }
+                }
+                let text: String = self.c[start..self.i].iter().collect();
+                parse_addr(&text).map(Expr::At)
+            }
+            Some(c) if c.is_ascii_digit() => self.number().map(Expr::Int),
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let w = self.word();
+                Ok(match w.as_str() {
+                    "p" | "ptr" => Expr::Ptr,
+                    "c" | "cell" => Expr::Cell,
+                    "steps" => Expr::Steps,
+                    "out" => Expr::Out,
+                    _ => Expr::Name(w),
+                })
+            }
+            Some(c) => Err(format!("unexpected `{c}`")),
+        }
+    }
+}
+
+fn char_literal(v: &str) -> Result<i64, String> {
+    let chars: Vec<char> = v.chars().collect();
+    let inner: String = chars[1..chars.len() - 1].iter().collect();
+    let c = match inner.as_str() {
+        "\\n" => '\n',
+        "\\t" => '\t',
+        "\\r" => '\r',
+        "\\0" => '\0',
+        "\\\\" => '\\',
+        "\\'" => '\'',
+        s if s.chars().count() == 1 => s.chars().next().unwrap(),
+        _ => return Err(format!("bad character literal {v}")),
+    };
+    Ok(c as i64)
 }
 
 fn parse_i64(s: &str) -> Result<i64, String> {
@@ -373,67 +658,6 @@ fn parse_addr(a: &str) -> Result<Addr, String> {
     match split_name(a) {
         Some((n, off)) => Ok(Addr { base: Base::Name(n), off }),
         None => Err(format!("`@{a}` is not a cell address (use @5, @+1, @-2, @F+3 or @name)")),
-    }
-}
-
-fn parse_lhs(l: &str) -> Result<Lhs, String> {
-    Ok(match l {
-        "p" | "ptr" => Lhs::Ptr,
-        "c" | "cell" => Lhs::Cell,
-        "steps" => Lhs::Steps,
-        "out" => Lhs::OutLen,
-        _ if l.starts_with("p%") || l.starts_with("ptr%") => {
-            let m = parse_i64(l.split_once('%').unwrap().1)?;
-            if m <= 0 {
-                return Err("the modulus must be positive".into());
-            }
-            Lhs::PtrMod(m)
-        }
-        _ if l.starts_with('@') => {
-            let b = &l[1..];
-            if let Some((a, c)) = b.split_once(':') {
-                let (a, c) = (parse_addr(a)?, parse_addr(c)?);
-                if a.base == c.base && a.off > c.off {
-                    return Err("range start is after range end".into());
-                }
-                Lhs::Range(a, c)
-            } else {
-                Lhs::At(parse_addr(b)?)
-            }
-        }
-        _ if is_ident(l) || split_name(l).is_some() => {
-            let (n, off) = split_name(l).unwrap();
-            Lhs::At(Addr { base: Base::Name(n), off })
-        }
-        _ => return Err(format!("unknown left side `{l}` (use p, p%N, c, @N, @+N, @F+N, a layout name, steps or out)")),
-    })
-}
-
-fn parse_rhs(v: &str) -> Result<Rhs, String> {
-    let chars: Vec<char> = v.chars().collect();
-    if chars.len() >= 3 && chars[0] == '\'' && chars[chars.len() - 1] == '\'' {
-        let inner: String = chars[1..chars.len() - 1].iter().collect();
-        let c = match inner.as_str() {
-            "\\n" => '\n',
-            "\\t" => '\t',
-            "\\r" => '\r',
-            "\\0" => '\0',
-            "\\\\" => '\\',
-            "\\'" => '\'',
-            s if s.chars().count() == 1 => s.chars().next().unwrap(),
-            _ => return Err(format!("bad character literal {v}")),
-        };
-        return Ok(Rhs::Int(c as i64));
-    }
-    if let Some(h) = v.strip_prefix("0x") {
-        return i64::from_str_radix(h, 16).map(Rhs::Int).map_err(|_| format!("`{v}` is not a number"));
-    }
-    if let Ok(n) = v.parse::<i64>() {
-        return Ok(Rhs::Int(n));
-    }
-    match split_name(v) {
-        Some((n, off)) => Ok(Rhs::Mark(n, off)),
-        None => Err(format!("`{v}` is not a number or a mark such as F+2")),
     }
 }
 
@@ -753,17 +977,34 @@ mod tests {
         let p = Program::parse("t", "{config cells=16 eof=keep}+{p=0 c=1 @0:3>=0 c!=','}");
         assert_eq!(p.pragmas.len(), 2);
         assert_eq!(p.annots[0].conds.len(), 4);
-        assert_eq!(p.annots[0].conds[3].rhs, Rhs::Int(',' as i64));
+        assert_eq!(p.annots[0].conds[3].rhs, Expr::Int(',' as i64));
         let p = Program::parse("t", "{layout F: T=-1 N=+1}{mark F p=F+0 @+1:+8=0 T>=2 p%9=0}");
         assert!(p.diags.is_empty(), "{:?}", p.diags);
         assert_eq!(p.layout[0], ("T".to_string(), Addr { base: Base::Name("F".into()), off: -1 }));
         assert_eq!(p.annots[0].marks, vec!["F".to_string()]);
-        assert_eq!(p.annots[0].conds[0].rhs, Rhs::Mark("F".into(), 0));
-        assert_eq!(p.annots[0].conds[3].lhs, Lhs::PtrMod(9));
+        assert_eq!(p.annots[0].conds[0].rhs.name_plus_const(), Some(("F", 0)));
+        assert_eq!(
+            p.annots[0].conds[3].lhs,
+            Lhs::Expr(Expr::Bin(BinOp::Mod, Box::new(Expr::Ptr), Box::new(Expr::Int(9))))
+        );
         let p = Program::parse("t", "{x=1 =2}");
         assert_eq!(p.diags[0].code, "bad-annotation");
         let p = Program::parse("t", "+ // note {p=1}");
         assert_eq!(p.diags[0].code, "annotation-in-comment");
+    }
+
+    #[test]
+    fn parses_arithmetic() {
+        let p = Program::parse("t", "{a + b <= 1, (x-1)*2 != @F+3, p = F + 2, @+1:+3=0 c%2=1 -steps<0}");
+        assert!(p.diags.is_empty(), "{:?}", p.diags);
+        let t: Vec<_> = p.annots[0].conds.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(t, vec!["a+b<=1", "(x-1)*2!=@F+3", "p=F+2", "@+1:+3=0", "c%2=1", "-steps<0"]);
+        let c = &p.annots[0].conds[1];
+        assert_eq!(c.rhs, Expr::At(Addr { base: Base::Name("F".into()), off: 3 }));
+        assert_eq!(p.annots[0].conds[2].rhs.name_plus_const(), Some(("F", 2)));
+        assert!(parse_cond("a+=1").is_err());
+        assert!(parse_cond("(a+1=2").is_err());
+        assert_eq!(parse_expr("2*3+4%3-10/3").unwrap().constant(), Some(4));
     }
 
     #[test]

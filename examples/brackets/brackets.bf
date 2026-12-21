@@ -71,7 +71,7 @@
 >[                      // EOF: stop
  <<->>-
 {p=G+2 c=0}]<
-{p=G+1 c=0 e=0 k<=7 op<=1 cl<=1}
+{p=G+1 c=0 e=0 k<=7 op<=1 cl<=1 op+cl<=1}
 >>>                     // at op
 [-                      // OPENER: push k
  <<<<-                  // go = 0
@@ -91,7 +91,7 @@
  <<
 {p=G+5}]
 >>>                     // at Pu
-{p=G+8 @G+3:G+7=0 z=0 Pu<=1 Po<=1}
+{p=G+8 @G+3:G+7=0 z=0 Pu<=1 Po<=1 Pu+Po<=1}
 [->]>>[-<]              // push: end at G+11; pop: at G+9; neither: at G+10
 <<<<<<<<<<              // now at the new G
 {p>=G-1 p<=G+1}
