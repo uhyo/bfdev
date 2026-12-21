@@ -98,8 +98,11 @@ pub struct Case {
     #[serde(default)]
     pub rest_zero: bool,
     pub expect_ptr: Option<i64>,
-    /// Expected cells by address, like `tape_at`. Other cells are not checked.
+    /// Expected cells by address, like `tape_at`. Other cells are not checked, unless
+    /// `rest_zero` is set: then every cell not listed must be 0.
     pub expect_at: Option<BTreeMap<String, u32>>,
+    /// Expected number of input bytes read.
+    pub expect_read: Option<usize>,
     /// Expected fault kind, e.g. "negative_pointer" or "assert_failed".
     pub expect_error: Option<String>,
     pub config: Option<CfgSpec>,
@@ -263,6 +266,7 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
         if expected_out.is_none()
             && case.expect_tape.is_none()
             && case.expect_at.is_none()
+            && case.expect_read.is_none()
             && case.expect_ptr.is_none()
             && case.expect_error.is_none()
         {
@@ -340,17 +344,31 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
         }
         if let Some(exp) = &case.expect_at {
             let mut bad = Vec::new();
+            let mut listed = HashSet::new();
             for (k, want) in exp {
-                match cell_addr(&m, k) {
-                    Ok(i) => {
-                        let got = m.at(i);
-                        if got != *want {
-                            bad.push((format!("{k}(@{i})={want}"), format!("{k}(@{i})={got}")));
+                match cell_addrs(&m, k) {
+                    Ok(is) => {
+                        for i in is {
+                            listed.insert(i);
+                            let got = m.at(i);
+                            if got != *want {
+                                bad.push((format!("{k}(@{i})={want}"), format!("{k}(@{i})={got}")));
+                            }
                         }
                     }
                     Err(e) => bad.push((format!("{k}={want}"), e)),
                 }
             }
+            if case.rest_zero && case.expect_tape.is_none() {
+                if let Some((lo, hi)) = m.nonzero_extent() {
+                    for i in lo..=hi {
+                        if !listed.contains(&i) && m.at(i) != 0 {
+                            bad.push((format!("@{i}=0"), format!("@{i}={}", m.at(i))));
+                        }
+                    }
+                }
+            }
+            bad.truncate(20);
             if !bad.is_empty() {
                 failures.push(Failure {
                     what: "tape".into(),
@@ -358,6 +376,11 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
                     actual: bad.iter().map(|b| b.1.clone()).collect::<Vec<_>>().join(" "),
                     detail: None,
                 });
+            }
+        }
+        if let Some(exp) = case.expect_read {
+            if m.inpos != exp {
+                failures.push(Failure { what: "input read".into(), expected: exp.to_string(), actual: m.inpos.to_string(), detail: None });
             }
         }
         if let Some(exp) = case.expect_ptr {
@@ -420,25 +443,48 @@ fn region(src: &str, from: Option<&Locator>, until: Option<&Locator>) -> Result<
     Ok(out)
 }
 
-/// Address of a `tape_at` / `expect_at` key: `5`, `-1`, `F+3`, `@F+3`, or a layout name.
-fn cell_addr(m: &Machine, key: &str) -> Result<i64, String> {
-    let k = key.trim();
-    let k = k.strip_prefix('@').unwrap_or(k);
-    let a = if let Ok(n) = k.parse::<i64>() {
-        crate::source::Addr { base: crate::source::Base::Abs, off: n }
-    } else {
-        crate::source::parse_addr(k)?
+/// Cells named by a `tape_at` / `expect_at` key: `5`, `@F+3`, `F+13*2+1`, a layout name,
+/// or a range `A:B` of any of these. In a key, a mark or layout name stands for its address.
+fn cell_addrs(m: &Machine, key: &str) -> Result<Vec<i64>, String> {
+    let one = |t: &str| -> Result<i64, String> {
+        let t = t.trim();
+        let t = t.strip_prefix('@').unwrap_or(t);
+        let e = crate::source::parse_expr(t)?;
+        addr_of(m, &e)
     };
-    m.resolve(&a)
+    match key.split_once(':') {
+        Some((a, b)) => {
+            let (a, b) = (one(a)?, one(b)?);
+            if b < a {
+                return Err(format!("range `{key}` is empty ({a} > {b})"));
+            }
+            Ok((a..=b).collect())
+        }
+        None => Ok(vec![one(key)?]),
+    }
+}
+
+fn addr_of(m: &Machine, e: &crate::source::Expr) -> Result<i64, String> {
+    use crate::source::{Addr, Base, Expr};
+    Ok(match e {
+        Expr::Int(v) => *v,
+        Expr::Ptr => m.ptr(),
+        Expr::Name(n) => m.resolve(&Addr { base: Base::Name(n.clone()), off: 0 })?,
+        Expr::At(a) => m.resolve(a)?,
+        Expr::Neg(x) => -addr_of(m, x)?,
+        Expr::Bin(op, a, b) => op.apply(addr_of(m, a)?, addr_of(m, b)?)?,
+        _ => return Err("an address uses numbers, mark and layout names, p, and + - * / %".into()),
+    })
 }
 
 fn set_cells(m: &mut Machine, cells: &BTreeMap<String, u32>) -> Result<(), String> {
     for (k, v) in cells {
-        let i = cell_addr(m, k)?;
         if *v > m.max {
             return Err(format!("{k}={v} does not fit in {} bits", m.cfg.cells));
         }
-        m.poke(i, *v).map_err(|e| format!("{k}: {e}"))?;
+        for i in cell_addrs(m, k)? {
+            m.poke(i, *v).map_err(|e| format!("{k}: {e}"))?;
+        }
     }
     Ok(())
 }

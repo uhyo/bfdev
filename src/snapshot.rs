@@ -230,8 +230,26 @@ pub fn render(s: &Snapshot, file: &str) -> String {
     }
     if let Some(a) = &s.at {
         let gutter = format!("{:>5} | ", a.line);
-        o += &format!("{gutter}{}\n", a.source);
-        let pad: String = a.source.chars().take((a.col - 1) as usize).map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
+        // Show at most about 100 characters of a long line, around the column.
+        let chars: Vec<char> = a.source.chars().collect();
+        let col = (a.col - 1) as usize;
+        let (from, to) = if chars.len() > 110 {
+            let from = col.saturating_sub(50);
+            (from, (from + 100).min(chars.len()))
+        } else {
+            (0, chars.len())
+        };
+        let mut shown: String = chars[from..to].iter().collect();
+        if from > 0 {
+            shown = format!("...{shown}");
+        }
+        if to < chars.len() {
+            shown.push_str("...");
+        }
+        o += &format!("{gutter}{shown}\n");
+        let lead = if from > 0 { 3 } else { 0 };
+        let pad: String = " ".repeat(lead)
+            + &chars[from..col.min(chars.len()).max(from)].iter().map(|c| if *c == '\t' { '\t' } else { ' ' }).collect::<String>();
         o += &format!("{:>5} | {pad}^ next: {}\n", "", a.op);
     }
     for (i, l) in s.loops.iter().enumerate() {

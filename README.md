@@ -27,11 +27,12 @@ run in one go).
 
 ## Source format
 
-A `.bf` file is ordinary BF plus three extensions. `bfdev strip` removes them and
+A `.bf` file is ordinary BF plus a few extensions. `bfdev strip` removes them and
 gives back portable BF (it notes on stderr when `{config}` settings are dropped).
 
 | Syntax | Meaning |
 | --- | --- |
+| `>*91` | The command repeated 91 times (also `+*N`, `-*N`, `<*N`, `.*N`). `strip` writes it out. |
 | `// text` | Line comment. Anything after `//` is ignored, so `.` `,` `-` in prose are safe there. |
 | `#` | Breakpoint marker. `debug` stops here; `run --dump-markers` prints the state here. |
 | `{p=3 c=0}` | Assertion, checked at run time (and statically for `p=`). |
@@ -267,12 +268,13 @@ Keys of a case:
 | `program` / `code` | a file (relative to the test file) or inline code |
 | `input` / `input_bytes` / `input_file` | the program's input |
 | `output` / `output_bytes` / `output_file` | the expected output |
-| `from`, `until` | run only part of `program`: from the line containing the `from` text (or that line number) up to, not including, the `until` line; the text must be on one line only |
+| `from`, `until` | run only part of `program`: from the line containing the `from` text (or that line number) up to, not including, the `until` line; the `from` text must be on one line only, and `until` is the first line after it with that text |
 | `marks` | marks to set before the run, e.g. `{ F = 3 }` |
 | `tape`, `ptr` | start from these cells and this pointer position |
-| `tape_at` | more starting cells by address: `"5"`, `"F+3"`, or a layout name |
+| `tape_at` | more starting cells by address: `"5"`, `"F+3"`, `"F+13*2+1"`, a layout name, or a range such as `"F+1:F+8"`; a mark or layout name here stands for its address |
 | `expect_tape` | cells from @0 on; only these are compared unless `rest_zero = true` |
-| `expect_at` | expected cells by address, like `tape_at`; other cells are not checked |
+| `expect_at` | expected cells by address, like `tape_at`; other cells are not checked, unless `rest_zero = true`: then every other cell must be 0 |
+| `expect_read` | how many input bytes the program read |
 | `expect_ptr` | the pointer at the end |
 | `expect_error` | a runtime error kind, e.g. `assert_failed`, `negative_pointer` |
 | `config` | semantics for this case |
@@ -320,6 +322,8 @@ The counter is 5, not 6: line 5 has one `+` too few.
 - Test routines on their own: write a case with `from`/`until` that runs just that
   part of the program on a prepared tape (`marks`, `tape_at`, `expect_at`), so the test
   keeps up with the program. `code` with inline BF works for a routine not written yet.
+- Write long runs as `>*210` rather than counting 210 `>` by eye. Messages, `profile` and
+  `annotate` then point at short lines.
 - Put comments after `//`. Bare prose is legal BF comment text, but punctuation in it
   runs as commands.
 - When something hangs, `run` stops at the timeout and shows which loop it was in;

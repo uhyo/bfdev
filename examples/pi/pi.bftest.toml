@@ -1,0 +1,255 @@
+# Tests for pi.bf.  Run with: bfdev test pi.bftest.toml
+#
+# Expected digits come from tools/ref.py (Machin's formula with Python integers).
+# Region cases run one part of pi.bf, picked with `from` / `until`:
+#   "counters:"  parsing N and setting up the two counters
+#   "records:"   making the array of records (decimal m and d with carries)
+#   "walk:"      one iteration of the spigot over prepared records
+#   "release:"   the predigit step: hold a 9, release nines, turn a 10 into a carry
+#   "drop:"      dropping the top three records
+program = "pi.bf"
+
+[config]
+timeout = 120
+
+# ---- whole program -----------------------------------------------------------
+
+[[case]]
+name = "N = 1"
+input = "1\n"
+output = "3\n"
+
+[[case]]
+name = "N = 2"
+input = "2\n"
+output = "31\n"
+
+[[case]]
+name = "N = 5, no newline (EOF ends the number)"
+input = "5"
+output = "31415\n"
+
+[[case]]
+name = "N = 007 (leading zeros)"
+input = "007\n"
+output = "3141592\n"
+
+[[case]]
+name = "N = 10"
+input = "10\n"
+output = "3141592653\n"
+
+[[case]]
+name = "N = 32 (the 33rd iteration gives 10: a carry into a held digit)"
+input = "32\n"
+output = "31415926535897932384626433832795\n"
+
+[[case]]
+name = "N = 33"
+input = "33\n"
+output = "314159265358979323846264338327950\n"
+
+[[case]]
+name = "N = 45 (ends inside the held nines 99)"
+input = "45\n"
+output = "314159265358979323846264338327950288419716939\n"
+
+[[case]]
+name = "N = 46 (ends on the second held nine)"
+input = "46\n"
+output = "3141592653589793238462643383279502884197169399\n"
+
+[[case]]
+name = "N = 47 (just after the nines)"
+input = "47\n"
+output = "31415926535897932384626433832795028841971693993\n"
+
+[[case]]
+name = "N = 100"
+input = "100\n"
+output_file = "expected/100.txt"
+
+[[case]]
+name = "N = 299"
+input = "299\n"
+output_file = "expected/299.txt"
+
+[[case]]
+name = "N = 300"
+input = "300\n"
+output_file = "expected/300.txt"
+
+[[case]]
+name = "N = 300, EOF"
+input = "300"
+output_file = "expected/300.txt"
+
+[[case]]
+name = "N = 770, slow: the six nines from digit 763 on are held and released (about 30 s)"
+input = "770\n"
+output_file = "expected/770.txt"
+
+# ---- counters: parsing N ---------------------------------------------------------
+
+[[case]]
+name = "counters: N = 250"
+until = "record 1 (made by hand"
+input = "250\n"
+expect_at = { al = 51, ah = 2, ol = 50, oh = 2, more = 1, ago = 1, dh = 0, dt = 0, du = 0 }
+expect_ptr = 14
+
+[[case]]
+name = "counters: N = 300 (ol = 0 becomes 100)"
+until = "record 1 (made by hand"
+input = "300\n"
+expect_at = { al = 1, ah = 3, ol = 100, oh = 2, more = 1, ago = 1 }
+expect_ptr = 14
+
+[[case]]
+name = "counters: N = 7 at EOF"
+until = "record 1 (made by hand"
+input = "7"
+expect_at = { al = 8, ah = 0, ol = 7, oh = 0 }
+expect_ptr = 14
+
+# ---- records: the array for N = 29 has 1 + 15*3 + 15*4 = 106 records --------------
+# record r starts at 50 + 91 r; record 106 is at 9696: m = 106, d = 211, C' = 999999 - 106
+
+[[case]]
+name = "records: N = 29 makes records 1 to 106 with m = i and d = 2i - 1"
+until = "record 1 gets d = 10"
+input = "29\n"
+expect_at = { "9780" = 1, "9871" = 0, "9697" = 6, "9710" = 0, "9723" = 1, "9736" = 0, "9699" = 1, "9712" = 1, "9725" = 2, "9738" = 0, "9698" = 8, "9711" = 8, "9724" = 7, "9737" = 9, "9705" = 3, "9718" = 9, "9731" = 8, "9744" = 9, "142" = 1, "144" = 1, "150" = 0, "225" = 1 }
+expect_ptr = 14
+
+[[case]]
+name = "records: record 100 (m = 100, d = 199: carries into a third digit)"
+until = "record 1 gets d = 10"
+input = "29\n"
+# record 100 starts at 9150
+expect_at = { "9151" = 0, "9164" = 0, "9177" = 1, "9153" = 9, "9166" = 9, "9179" = 1, "9152" = 0, "9165" = 0, "9178" = 8, "9159" = 0, "9234" = 1 }
+
+# ---- walk: one spigot iteration over prepared records ------------------------------
+# Record 1 is at 141 (g cells 141, 154, ..., 206; R at 225), record 2 at 232 (R at 316).
+# Cells of column 0: +1 m  +2 D'  +3 d  +6 x  +9 C'; column k adds 13k. qi is at +82.
+
+[[case]]
+name = "walk: record 1 alone, A = 7 and q from above = 5: x = 75, digit 7, A = 5"
+from = "the walk: one record per iteration from the top down"
+until = "Q = qi of record 0"
+tape_at = { "141" = 1, "154" = 1, "167" = 1, "180" = 1, "193" = 1, "206" = 1, "142" = 1, "143" = 9, "156" = 8, "169" = 9, "182" = 9, "195" = 9, "208" = 9, "157" = 1, "147" = 7, "223" = 5, "225" = 1 }
+ptr = 225
+expect_at = { "132" = 7, "147" = 5, "160" = 0, "223" = 0, "222" = 0, "231" = 0, "150" = 0, "220" = 0 }
+expect_ptr = 134
+
+[[case]]
+name = "walk: two records only: x2 = 20, q = 6, x1 = 20 + 6 = 26, digit 2 (pi ~ 2.67 with 2 terms)"
+from = "the walk: one record per iteration from the top down"
+until = "Q = qi of record 0"
+tape_at = { "141" = 1, "154" = 1, "167" = 1, "180" = 1, "193" = 1, "206" = 1, "142" = 1, "143" = 9, "156" = 8, "169" = 9, "182" = 9, "195" = 9, "208" = 9, "157" = 1, "147" = 2, "225" = 1, "232" = 1, "245" = 1, "258" = 1, "271" = 1, "284" = 1, "297" = 1, "233" = 2, "234" = 6, "247" = 9, "260" = 9, "273" = 9, "286" = 9, "299" = 9, "235" = 3, "238" = 2, "316" = 1 }
+ptr = 316
+expect_at = { "132" = 2, "238" = 2, "147" = 6, "314" = 0, "223" = 0, "251" = 0, "160" = 0 }
+expect_ptr = 134
+
+[[case]]
+name = "walk: d = 1999, m = 1000, A = 1998, q from above = 18: x = 37980, q = 18 (the largest)"
+from = "the walk: one record per iteration from the top down"
+until = "Q = qi of record 0"
+# record 2 holds the numbers of record i = 1000: m = 1000, d = 1999, D' = 998000
+tape_at = { "141" = 1, "154" = 1, "167" = 1, "180" = 1, "193" = 1, "206" = 1, "142" = 1, "143" = 9, "156" = 8, "169" = 9, "182" = 9, "195" = 9, "208" = 9, "157" = 1, "147" = 7, "225" = 1, "232" = 1, "245" = 1, "258" = 1, "271" = 1, "284" = 1, "297" = 1, "272" = 1, "235" = 9, "248" = 9, "261" = 9, "274" = 1, "273" = 8, "286" = 9, "299" = 9, "238" = 8, "251" = 9, "264" = 9, "277" = 1, "314" = 18, "316" = 1 }
+ptr = 316
+# record 1 gets 18 * 1: x = 70 + 18 = 88, so the digit is 8 and A = 8
+expect_at = { "238" = 8, "251" = 9, "264" = 9, "277" = 1, "290" = 0, "303" = 0, "147" = 8, "160" = 0, "132" = 8, "322" = 0 }
+expect_ptr = 134
+
+[[case]]
+name = "walk: q = 0 (x = 50 < d = 1999) hands nothing down"
+from = "the walk: one record per iteration from the top down"
+until = "Q = qi of record 0"
+tape_at = { "141" = 1, "154" = 1, "167" = 1, "180" = 1, "193" = 1, "206" = 1, "142" = 1, "143" = 9, "156" = 8, "169" = 9, "182" = 9, "195" = 9, "208" = 9, "157" = 1, "147" = 7, "225" = 1, "232" = 1, "245" = 1, "258" = 1, "271" = 1, "284" = 1, "297" = 1, "272" = 1, "235" = 9, "248" = 9, "261" = 9, "274" = 1, "273" = 8, "286" = 9, "299" = 9, "238" = 5, "316" = 1 }
+ptr = 316
+expect_at = { "238" = 0, "251" = 5, "264" = 0, "147" = 0, "160" = 0, "132" = 7 }
+expect_ptr = 134
+
+# ---- release: the predigit step (ptr at Q) ---------------------------------------
+
+[[case]]
+name = "release: a 9 is held"
+from = "// ---- predigit handling"
+until = "// ---- drop the top three records"
+ptr = 28
+tape_at = { Q = 9, P = 3, H = 1, NN = 1, ol = 5, more = 1 }
+output = ""
+expect_at = { Q = 0, P = 3, H = 1, NN = 2, ol = 5, more = 1, e9 = 0 }
+expect_ptr = 31
+
+[[case]]
+name = "release: a digit releases the predigit and the held nines"
+from = "// ---- predigit handling"
+until = "// ---- drop the top three records"
+ptr = 28
+tape_at = { Q = 5, P = 3, H = 1, NN = 2, ol = 10, more = 1 }
+output = "399"
+expect_at = { Q = 0, P = 5, H = 1, NN = 0, ol = 7, more = 1, V = 0, E = 0, fill = 0, cy = 0, t1 = 0, t2 = 0 }
+expect_ptr = 31
+
+[[case]]
+name = "release: a 10 is a carry: P + 1 and the held nines turn into zeros"
+from = "// ---- predigit handling"
+until = "// ---- drop the top three records"
+ptr = 28
+tape_at = { Q = 10, P = 3, H = 1, NN = 2, ol = 10, more = 1 }
+output = "400"
+expect_at = { Q = 0, P = 0, H = 1, NN = 0, ol = 7, more = 1, V = 0, E = 0, fill = 0, cy = 0 }
+expect_ptr = 31
+
+[[case]]
+name = "release: six held nines and a carry"
+from = "// ---- predigit handling"
+until = "// ---- drop the top three records"
+ptr = 28
+tape_at = { Q = 10, P = 4, H = 1, NN = 6, ol = 20, more = 1 }
+output = "5000000"
+expect_at = { P = 0, NN = 0, ol = 13, more = 1 }
+expect_ptr = 31
+
+[[case]]
+name = "release: the first digit is only stored"
+from = "// ---- predigit handling"
+until = "// ---- drop the top three records"
+ptr = 28
+tape_at = { Q = 3, ol = 5, more = 1 }
+output = ""
+expect_at = { Q = 0, P = 3, H = 1, NN = 0, ol = 5, more = 1 }
+expect_ptr = 31
+
+[[case]]
+name = "release: the count stops the output in the middle of the nines"
+from = "// ---- predigit handling"
+until = "// ---- drop the top three records"
+ptr = 28
+tape_at = { Q = 7, P = 1, H = 1, NN = 3, ol = 2, more = 1 }
+output = "19"
+expect_at = { P = 7, NN = 0, ol = 0, oh = 0, more = 0 }
+expect_ptr = 31
+
+[[case]]
+name = "release: the count goes from 101 to 100"
+from = "// ---- predigit handling"
+until = "// ---- drop the top three records"
+ptr = 28
+tape_at = { Q = 4, P = 2, H = 1, ol = 1, oh = 1, more = 1 }
+output = "2"
+expect_at = { P = 4, ol = 100, oh = 0, more = 1 }
+expect_ptr = 31
+
+# ---- drop ------------------------------------------------------------------------
+
+[[case]]
+name = "drop: six records in use become three"
+from = "// ---- drop the top three records"
+until = "end of the digit loop"
+ptr = 31
+tape_at = { "225" = 1, "316" = 1, "407" = 1, "498" = 1, "589" = 1, "680" = 1 }
+expect_at = { "225" = 1, "316" = 1, "407" = 1, "498" = 0, "589" = 0, "680" = 0 }
+expect_ptr = 26

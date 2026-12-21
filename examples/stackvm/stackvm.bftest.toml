@@ -1,0 +1,420 @@
+# Tests for stackvm.bf. Run with: bfdev test stackvm.bftest.toml
+# Input of every end-to-end case: the stack program, a bang, then the program's input.
+# Expected outputs were computed with tools/stackref.py (a reference interpreter in Python).
+
+program = "stackvm.bf"
+
+# ---- sample programs ---------------------------------------------------------
+
+[[case]]
+name = "sample: factorial table 0! to 8!"
+# f = 1; n = 0; while n < 9: print "n! = f"; n += 1; f *= n
+input = '1>f0>n n9<[n.33e32e61e32ef.10e n1+>n fn*>f n9<]!'
+output = "0! = 1\n1! = 1\n2! = 2\n3! = 6\n4! = 24\n5! = 120\n6! = 720\n7! = 5040\n8! = 40320\n"
+
+[[case]]
+name = "sample: fibonacci up to 65535"
+# v: a is valid, w: b is valid (no 16-bit overflow made it); u = 1 - (c < b)
+input = '0>a1>b1>v1>w v[a.10e ab+>c cb<1s->u b>a w>v c>b u>w v]!'
+output = "0\n1\n1\n2\n3\n5\n8\n13\n21\n34\n55\n89\n144\n233\n377\n610\n987\n1597\n2584\n4181\n6765\n10946\n17711\n28657\n46368\n"
+
+[[case]]
+name = "sample: echo input reversed"
+# push a 0 sentinel; read until EOF; drop the EOF 0; print until the sentinel
+input = '0,d[,d]xd[ed]x!hello, world'
+output = "dlrow ,olleh"
+
+[[case]]
+name = "sample: echo reversed, 100 bytes deep (stack depth 101)"
+input = '0,d[,d]xd[ed]x!abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB'
+output = "BA9876543210zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxwvutsrqponmlkjihgfedcba"
+
+[[case]]
+name = "sample: echo reversed, empty input"
+input = '0,d[,d]xd[ed]x!'
+output = ""
+
+[[case]]
+name = "sample: sum of the digits in the input"
+# t = 0; for each byte c: v = c - 48; if v < 10 then t += v
+input = '0>t,d[48-d10<[dt+>t0]x,d]xt.10e!a1b2c3 99'
+output = "24\n"
+
+[[case]]
+name = "sample: sum of digits, many digits (two bytes of sum)"
+input = '0>t,d[48-d10<[dt+>t0]x,d]xt.10e!99999999999999999999999999999999999999999999999999'
+output = "450\n"
+
+[[case]]
+name = "sample: multiplication table (nested loops)"
+input = '1>i i10<[1>j j10<[ij*.32e j1+>j j10<]10e i1+>i i10<]!'
+output = "1 2 3 4 5 6 7 8 9 \n2 4 6 8 10 12 14 16 18 \n3 6 9 12 15 18 21 24 27 \n4 8 12 16 20 24 28 32 36 \n5 10 15 20 25 30 35 40 45 \n6 12 18 24 30 36 42 48 54 \n7 14 21 28 35 42 49 56 63 \n8 16 24 32 40 48 56 64 72 \n9 18 27 36 45 54 63 72 81 \n"
+
+[[case]]
+name = "sample: division and modulo, also by zero"
+input = '7 0/. 32e 7 0%. 32e 0 0/. 32e 0 0%. 32e 65535 0/. 32e 65535 0%. 32e 100 7/. 32e 100 7%. 32e 65535 1/. 32e 65535 65535%. 32e 6 7/. 32e 6 7%. 10e!'
+output = "0 0 0 0 0 0 14 2 65535 0 0 6\n"
+
+# ---- the language, piece by piece ---------------------------------------------
+
+[[case]]
+name = "literals: decimal printing and 16-bit wrap"
+input = '0. 32e 9. 32e 10. 32e 255. 32e 256. 32e 9999. 32e 10000. 32e 65535. 32e 65536. 32e 70000.!'
+output = "0 9 10 255 256 9999 10000 65535 0 4464"
+
+[[case]]
+name = "literals: whitespace, unknown chars and commands end a number"
+input = "1 2+. 3\t4\n+. 5#6+. 7?8+. 1d+.!"
+output = "3711152"
+
+[[case]]
+name = "arithmetic wraps at 16 bits"
+input = '65535 1+. 32e 0 1-. 32e 300 300*. 32e 65535 65535*. 32e 256 256*. 32e 255 255*. 32e 1000 70*.!'
+output = "0 65535 24464 1 0 65025 4464"
+
+[[case]]
+name = "compare: = and < on high and low bytes"
+input = '3 3=. 4 3=. 256 256=. 1 257=. 3 4<. 4 3<. 3 3<. 256 255<. 255 256<. 65535 0<. 0 65535<. 65534 65535<.!'
+output = "101010001011"
+
+[[case]]
+name = "stack: dup swap drop over"
+input = '5d*. 1 2s.. 1 2o... 1 2x. 7 8 9 o s x . . .!'
+output = "25121211887"
+
+[[case]]
+name = "print byte uses the low 8 bits"
+input = '65e 321e 10e!'
+output = "AA\n"
+
+[[case]]
+name = "input: comma pushes bytes, then 0 at EOF"
+input = ',.32e,.32e,.!AB'
+output = "65 66 0"
+
+[[case]]
+name = "input: a program with no bang reads nothing"
+input = '5., .'
+output = "50"
+
+[[case]]
+name = "empty program"
+input = '!'
+output = ""
+
+[[case]]
+name = "variables: all 21 readable letters keep their values"
+input = '1>a2>b3>c6>f7>g8>h9>i10>j11>k12>l13>m14>n16>p17>q18>r20>t21>u22>v23>w25>y26>z a.32eb.32ec.32ef.32eg.32eh.32ei.32ej.32ek.32el.32em.32en.32ep.32eq.32er.32et.32eu.32ev.32ew.32ey.32ez.!'
+output = "1 2 3 6 7 8 9 10 11 12 13 14 16 17 18 20 21 22 23 25 26"
+
+[[case]]
+name = "variables: d e o s x can be stored (and then not read back)"
+input = '4>d5>e6>o7>s8>x 1 2 d.. 3 4 s.. 5 x. 6 7 o... 100>z 200>a z. a.!'
+output = "22341676100200"
+
+[[case]]
+name = "variables: > needs the letter right after it"
+input = '1>2. 3> a. 9>b b.!'
+output = "209"
+
+[[case]]
+name = "loops: skip nested brackets when the test is 0"
+input = '0[1[2]3]4. 1d[0[5[6]7.]9.0]8.!'
+output = "498"
+
+[[case]]
+name = "loops: countdown"
+input = '5d[d.32e1-d]x!'
+output = "5 4 3 2 1 "
+
+[[case]]
+name = "loops: a test of 256 or 65536-wrapped values"
+input = '256[1.0]65536[2.0]0 1-[3.0]!'
+output = "13"
+
+[[case]]
+name = "deep stack: 70 values summed"
+input = '1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++.!'
+output = "2485"
+
+[[case]]
+name = "slowest: 65535 / 1 and % 1 (one DIVMOD round per unit)"
+input = '65535 1/. 65535 1%. 65535 3/.!'
+output = "65535021845"
+
+# ---- parts of the interpreter on prepared tapes ---------------------------------------
+
+[[case]]
+name = "parse: program stored from cell 27, stops at the bang"
+from = "==== read the program into cells 27 and up"
+until = "==== mark the 26 variable records"
+input = "1 +!xy"
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 49, 32, 43]
+rest_zero = true
+expect_ptr = 32
+
+[[case]]
+name = "parse: EOF ends the program too"
+from = "==== read the program into cells 27 and up"
+until = "==== mark the 26 variable records"
+input = "ab"
+expect_at = { "27" = 97, "28" = 98, "29" = 0, "30" = 0 }
+expect_ptr = 31
+
+[[case]]
+name = "switch: percent sets DIVMOD SWAP DROP"
+from = "the switch: subtract the opcode"
+until = "D1: a digit starts a number"
+marks = { G = 0 }
+ptr = 24
+tape_at = { x = 37, f = 1 }
+expect_at = { divf = 1, swapf = 1, dropf = 1, subf = 0, mulf = 0, x = 0, f = 0, dv = 0, lv = 0 }
+expect_ptr = 24
+
+[[case]]
+name = "switch: digit 7 sets dg and dv = 7"
+from = "the switch: subtract the opcode"
+until = "D1: a digit starts a number"
+marks = { G = 0 }
+ptr = 24
+tape_at = { x = 55, f = 1 }
+expect_at = { dg = 1, dv = 7, lv = 0, lt = 0, x = 0, f = 0 }
+expect_ptr = 24
+
+[[case]]
+name = "switch: q is variable 16"
+from = "the switch: subtract the opcode"
+until = "D1: a digit starts a number"
+marks = { G = 0 }
+ptr = 24
+tape_at = { x = 113, f = 1 }
+expect_at = { lt = 1, lv = 16, dv = 0, dg = 0, x = 0, f = 0 }
+expect_ptr = 24
+
+[[case]]
+name = "switch: d is DUP"
+from = "the switch: subtract the opcode"
+until = "D1: a digit starts a number"
+marks = { G = 0 }
+ptr = 24
+tape_at = { x = 100, f = 1 }
+expect_at = { dupf = 1, lt = 0, ops = 0, t = 0, x = 0, f = 0 }
+expect_ptr = 24
+
+[[case]]
+name = "switch: d after a greater sign is a store into variable 3"
+from = "the switch: subtract the opcode"
+until = "D1: a digit starts a number"
+marks = { G = 0 }
+ptr = 24
+tape_at = { x = 100, f = 1, ops = 1 }
+expect_at = { dupf = 0, lt = 1, lv = 3, ops = 1, t = 0, x = 0, f = 0 }
+expect_ptr = 24
+
+[[case]]
+name = "switch: equals sets SUBB DROP ISZERO; greater sets ps"
+from = "the switch: subtract the opcode"
+until = "D1: a digit starts a number"
+marks = { G = 0 }
+ptr = 24
+tape_at = { x = 61, f = 1 }
+expect_at = { subf = 1, dropf = 1, zf = 1, swapf = 0, ps = 0, x = 0, f = 0 }
+expect_ptr = 24
+
+[[case]]
+name = "switch: a space sets nothing"
+from = "the switch: subtract the opcode"
+until = "D1: a digit starts a number"
+marks = { G = 0 }
+ptr = 24
+tape_at = { x = 32, f = 1 }
+expect_tape = []
+rest_zero = true
+expect_ptr = 24
+
+[[case]]
+name = "MUL: 1000 * 70 = 70000 mod 65536 = 4464"
+from = "sH to fH"
+until = "BACK after MUL"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sH = 3, sL = 232, tM = 1, tH = 0, tL = 70 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 17, 0, 0, 112]
+rest_zero = true
+expect_ptr = 7
+
+[[case]]
+name = "MUL: 300 * 300 = 24464 (all three byte products)"
+from = "sH to fH"
+until = "BACK after MUL"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sH = 1, sL = 44, tM = 1, tH = 1, tL = 44 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 95, 0, 0, 144]
+rest_zero = true
+expect_ptr = 7
+
+[[case]]
+name = "MUL: 65535 * 65535 = 1"
+from = "sH to fH"
+until = "BACK after MUL"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sH = 255, sL = 255, tM = 1, tH = 255, tL = 255 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]
+rest_zero = true
+expect_ptr = 7
+
+[[case]]
+name = "INC: 255 + 1 carries into the high byte"
+from = "// INC"
+until = "BACK after INC"
+marks = { T = 7 }
+ptr = 7
+tape_at = { tM = 1, tL = 255 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0]
+rest_zero = true
+expect_ptr = 7
+
+[[case]]
+name = "ADD: 300 + 500 = 800"
+from = "sH += tH"
+until = "BACK after ADD"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sH = 1, sL = 44, tM = 1, tH = 1, tL = 244 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, 32]
+rest_zero = true
+expect_ptr = 7
+
+[[case]]
+name = "ADD: 65535 + 1 = 0"
+from = "sH += tH"
+until = "BACK after ADD"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sH = 255, sL = 255, tM = 1, tL = 1 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1]
+rest_zero = true
+expect_ptr = 7
+
+[[case]]
+name = "SUBB: 5 - 7 = 65534 with borrow 1"
+from = "SUBB starts at tL"
+until = "BACK after SUBB"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sL = 5, tM = 1, tL = 7 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 254, 0, 0, 1, 0, 0, 0, 1]
+rest_zero = true
+expect_ptr = 14
+
+[[case]]
+name = "SUBB: 256 - 1 = 255, no borrow (borrow through the high byte)"
+from = "SUBB starts at tL"
+until = "BACK after SUBB"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sH = 1, tM = 1, tL = 1 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 255, 0, 0, 1, 0, 0, 0, 0]
+rest_zero = true
+expect_ptr = 14
+
+[[case]]
+name = "SUBB: 0 - 65535 = 1 with borrow 1"
+from = "SUBB starts at tL"
+until = "BACK after SUBB"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, tM = 1, tH = 255, tL = 255 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1]
+rest_zero = true
+expect_ptr = 14
+
+[[case]]
+name = "DIVMOD: 1000 / 7 = 142 rest 6"
+from = "tH to fH and ta"
+until = "BACK after DIVMOD"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sH = 3, sL = 232, tM = 1, tL = 7 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 142, 0, 0, 1, 0, 0, 0, 6]
+rest_zero = true
+expect_ptr = 14
+
+[[case]]
+name = "DIVMOD: 65535 / 256 = 255 rest 255"
+from = "tH to fH and ta"
+until = "BACK after DIVMOD"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sH = 255, sL = 255, tM = 1, tH = 1 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 255, 0, 0, 1, 0, 0, 0, 255]
+rest_zero = true
+expect_ptr = 14
+
+[[case]]
+name = "DIVMOD: 5 / 0 = 0 rest 0"
+from = "tH to fH and ta"
+until = "BACK after DIVMOD"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, sL = 5, tM = 1 }
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1]
+rest_zero = true
+expect_ptr = 14
+
+[[case]]
+name = "PDEC: 40320"
+from = "one round; tM is the round flag fl"
+until = "BACK after PDEC"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, tM = 1, tH = 157, tL = 128 }
+output = "40320"
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1]
+rest_zero = true
+expect_ptr = 7
+
+[[case]]
+name = "PDEC: 65535 (H = 255: 256 rounds)"
+from = "one round; tM is the round flag fl"
+until = "BACK after PDEC"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, tM = 1, tH = 255, tL = 255 }
+output = "65535"
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 1]
+rest_zero = true
+expect_ptr = 7
+
+[[case]]
+name = "PDEC: 0 and 100 (zeros inside are printed, leading ones not)"
+from = "one round; tM is the round flag fl"
+until = "BACK after PDEC"
+marks = { T = 14 }
+ptr = 14
+tape_at = { sM = 1, tM = 1, tL = 100 }
+output = "100"
+expect_ptr = 7
+
+[[case]]
+name = "STOREVAR: pop 513 into variable c (index 2 in the mailbox)"
+# 4 variable records at 0 7 14 21, stack records at 28 (1000) and 35 (513)
+from = "walk to the variable for STOREVAR"
+until = "BACK after STOREVAR"
+ptr = 2
+tape = [1,0,2,0,0,0,0, 1,0,0,0,0,0,0, 1,0,0,0,77,0,0, 1,0,0,0,0,0,0, 1,3,0,0,232,0,0, 1,2,0,0,1,0,0]
+expect_tape = [1,0,0,0,0,0,0, 1,0,0,0,0,0,0, 1,2,0,0,1,0,0, 1,0,0,0,0,0,0, 1,3,0,0,232,0,0]
+rest_zero = true
+expect_ptr = 14
+
+[[case]]
+name = "LOADVAR: push variable c (513) on top of 1000"
+from = "walk to the variable for LOADVAR"
+until = "BACK after LOADVAR"
+ptr = 2
+tape = [1,0,2,0,0,0,0, 1,0,0,0,0,0,0, 1,2,0,0,1,0,0, 1,0,0,0,0,0,0, 1,3,0,0,232,0,0]
+expect_tape = [1,0,0,0,0,0,0, 1,0,0,0,0,0,0, 1,2,0,0,1,0,0, 1,0,0,0,0,0,0, 1,3,0,0,232,0,0, 1,2,0,0,1,0,0]
+rest_zero = true
+expect_ptr = 35
