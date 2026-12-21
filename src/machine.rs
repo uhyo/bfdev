@@ -1,0 +1,435 @@
+//! Machine state and semantics shared by the fast and the step interpreter.
+
+use crate::source::{Annotation, Cond, Lhs};
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Eof {
+    /// Set the cell to 0 on end of input.
+    Zero,
+    /// Leave the cell unchanged.
+    Keep,
+    /// Set the cell to its maximum value (-1).
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Overflow {
+    Wrap,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Config {
+    pub cells: u32,
+    pub overflow: Overflow,
+    pub eof: Eof,
+    /// Allow the pointer to go left of cell 0.
+    pub negative: bool,
+    pub tape_limit: usize,
+    pub max_steps: Option<u64>,
+    pub timeout: Option<f64>,
+    pub max_output: usize,
+    pub asserts: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            cells: 8,
+            overflow: Overflow::Wrap,
+            eof: Eof::Zero,
+            negative: false,
+            tape_limit: 1 << 24,
+            max_steps: None,
+            timeout: Some(10.0),
+            max_output: 1 << 20,
+            asserts: true,
+        }
+    }
+}
+
+impl Config {
+    pub fn set(&mut self, key: &str, val: &str) -> Result<(), String> {
+        let bad = || format!("bad value `{val}` for `{key}`");
+        match key.replace('-', "_").as_str() {
+            "cells" => {
+                let b: u32 = val.parse().map_err(|_| bad())?;
+                if ![8, 16, 32].contains(&b) {
+                    return Err(format!("cells must be 8, 16 or 32 (got {val})"));
+                }
+                self.cells = b;
+            }
+            "overflow" => {
+                self.overflow = match val {
+                    "wrap" => Overflow::Wrap,
+                    "error" => Overflow::Error,
+                    _ => return Err(format!("overflow must be wrap or error (got {val})")),
+                }
+            }
+            "eof" => {
+                self.eof = match val {
+                    "zero" | "0" => Eof::Zero,
+                    "keep" | "unchanged" => Eof::Keep,
+                    "max" | "-1" => Eof::Max,
+                    _ => return Err(format!("eof must be zero, keep or max (got {val})")),
+                }
+            }
+            "negative" => {
+                self.negative = match val {
+                    "error" => false,
+                    "allow" => true,
+                    _ => return Err(format!("negative must be error or allow (got {val})")),
+                }
+            }
+            "tape_limit" => self.tape_limit = val.parse().map_err(|_| bad())?,
+            "max_steps" => self.max_steps = Some(val.parse().map_err(|_| bad())?),
+            "timeout" => {
+                let t: f64 = val.parse().map_err(|_| bad())?;
+                self.timeout = if t <= 0.0 { None } else { Some(t) };
+            }
+            "max_output" => self.max_output = val.parse().map_err(|_| bad())?,
+            _ => return Err(format!("unknown config key `{key}`")),
+        }
+        Ok(())
+    }
+
+    pub fn mask(&self) -> u32 {
+        if self.cells == 32 { u32::MAX } else { (1u32 << self.cells) - 1 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Fault {
+    NegativePointer,
+    TapeLimit { limit: usize },
+    Overflow { value: i64 },
+    Underflow { value: i64 },
+    StepLimit { limit: u64 },
+    Timeout { seconds: f64 },
+    OutputLimit { limit: usize },
+    AssertFailed { annotation: String, failed: String, actual: i64 },
+}
+
+impl Fault {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Fault::NegativePointer => "negative_pointer",
+            Fault::TapeLimit { .. } => "tape_limit",
+            Fault::Overflow { .. } => "overflow",
+            Fault::Underflow { .. } => "underflow",
+            Fault::StepLimit { .. } => "step_limit",
+            Fault::Timeout { .. } => "timeout",
+            Fault::OutputLimit { .. } => "output_limit",
+            Fault::AssertFailed { .. } => "assert_failed",
+        }
+    }
+    pub fn is_limit(&self) -> bool {
+        matches!(self, Fault::StepLimit { .. } | Fault::Timeout { .. } | Fault::OutputLimit { .. })
+    }
+    pub fn message(&self) -> String {
+        match self {
+            Fault::NegativePointer => "pointer moved left of cell 0 (use --negative allow to permit)".into(),
+            Fault::TapeLimit { limit } => format!("tape grew beyond {limit} cells"),
+            Fault::Overflow { value } => format!("cell overflow (would become {value})"),
+            Fault::Underflow { value } => format!("cell underflow (would become {value})"),
+            Fault::StepLimit { limit } => format!("step limit {limit} reached"),
+            Fault::Timeout { seconds } => format!("timeout after {seconds}s (likely an infinite loop; see the location below)"),
+            Fault::OutputLimit { limit } => format!("output exceeded {limit} bytes"),
+            Fault::AssertFailed { annotation, failed, actual } => {
+                format!("assertion {{{annotation}}} failed: `{failed}` but actual value is {actual}")
+            }
+        }
+    }
+}
+
+pub struct Machine {
+    pub tape: Vec<u32>,
+    /// Index in `tape` of logical cell 0.
+    pub org: usize,
+    pub idx: usize,
+    pub max: u32,
+    pub cfg: Config,
+    pub out: Vec<u8>,
+    pub input: Vec<u8>,
+    pub inpos: usize,
+    pub steps: u64,
+}
+
+impl Machine {
+    pub fn new(cfg: Config, input: Vec<u8>) -> Machine {
+        let len = 1024.min(cfg.tape_limit.max(1));
+        Machine {
+            tape: vec![0; len],
+            org: 0,
+            idx: 0,
+            max: cfg.mask(),
+            cfg,
+            out: Vec::new(),
+            input,
+            inpos: 0,
+            steps: 0,
+        }
+    }
+
+    /// Set initial cells (from logical 0) and the pointer.
+    pub fn set_initial(&mut self, cells: &[u32], ptr: i64) -> Result<(), String> {
+        for (i, &v) in cells.iter().enumerate() {
+            if v > self.max {
+                return Err(format!("initial cell @{i}={v} does not fit in {} bits", self.cfg.cells));
+            }
+            let rel = i as i64 + self.org as i64 - self.idx as i64;
+            self.ensure(rel, rel).map_err(|f| f.message())?;
+            let j = (i as i64 + self.org as i64) as usize;
+            self.tape[j] = v;
+        }
+        let rel = ptr + self.org as i64 - self.idx as i64;
+        self.ensure(rel, rel).map_err(|f| f.message())?;
+        self.idx = (ptr + self.org as i64) as usize;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn ptr(&self) -> i64 {
+        self.idx as i64 - self.org as i64
+    }
+
+    #[inline(always)]
+    pub fn cell(&self) -> u32 {
+        self.tape[self.idx]
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, v: u32) {
+        self.tape[self.idx] = v;
+    }
+
+    #[inline(always)]
+    pub fn move_by(&mut self, d: i64) -> Result<(), Fault> {
+        let n = self.idx as i64 + d;
+        if n >= 0 && (n as usize) < self.tape.len() {
+            self.idx = n as usize;
+            Ok(())
+        } else {
+            self.move_slow(n)
+        }
+    }
+
+    #[cold]
+    fn move_slow(&mut self, n: i64) -> Result<(), Fault> {
+        if n < 0 {
+            if !self.cfg.negative {
+                return Err(Fault::NegativePointer);
+            }
+            let extra = self.grow_left((-n) as usize)?;
+            self.idx = (n + extra as i64) as usize;
+        } else {
+            self.grow_right(n as usize + 1)?;
+            self.idx = n as usize;
+        }
+        Ok(())
+    }
+
+    /// Make sure cells idx+lo ..= idx+hi exist (may shift indices when growing left).
+    #[inline]
+    pub fn ensure(&mut self, lo: i64, hi: i64) -> Result<(), Fault> {
+        let a = self.idx as i64 + lo;
+        if a < 0 {
+            if !self.cfg.negative {
+                return Err(Fault::NegativePointer);
+            }
+            self.grow_left((-a) as usize)?;
+        }
+        let b = self.idx as i64 + hi;
+        if b >= self.tape.len() as i64 {
+            self.grow_right(b as usize + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Prepend at least `need` cells; returns how many were added.
+    fn grow_left(&mut self, need: usize) -> Result<usize, Fault> {
+        let len = self.tape.len();
+        if len + need > self.cfg.tape_limit {
+            return Err(Fault::TapeLimit { limit: self.cfg.tape_limit });
+        }
+        let extra = need.max(len).min(self.cfg.tape_limit - len);
+        let mut t = vec![0u32; extra + len];
+        t[extra..].copy_from_slice(&self.tape);
+        self.tape = t;
+        self.org += extra;
+        self.idx += extra;
+        Ok(extra)
+    }
+
+    fn grow_right(&mut self, min_len: usize) -> Result<(), Fault> {
+        if min_len > self.cfg.tape_limit {
+            return Err(Fault::TapeLimit { limit: self.cfg.tape_limit });
+        }
+        let new_len = min_len.max(self.tape.len() * 2).min(self.cfg.tape_limit);
+        self.tape.resize(new_len, 0);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn norm(&self, v: i64) -> Result<u32, Fault> {
+        match self.cfg.overflow {
+            Overflow::Wrap => Ok((v & self.max as i64) as u32),
+            Overflow::Error => {
+                if v < 0 {
+                    Err(Fault::Underflow { value: v })
+                } else if v > self.max as i64 {
+                    Err(Fault::Overflow { value: v })
+                } else {
+                    Ok(v as u32)
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn add(&mut self, d: i64) -> Result<(), Fault> {
+        let v = self.norm(self.tape[self.idx] as i64 + d)?;
+        self.tape[self.idx] = v;
+        Ok(())
+    }
+
+    /// The value a cell at a relative offset would get after adding `d` (caller must `ensure` first).
+    #[inline(always)]
+    pub fn peek_add(&self, off: i64, d: i64) -> Result<u32, Fault> {
+        let j = (self.idx as i64 + off) as usize;
+        self.norm(self.tape[j] as i64 + d)
+    }
+
+    #[inline(always)]
+    pub fn write_at(&mut self, off: i64, v: u32) {
+        let j = (self.idx as i64 + off) as usize;
+        self.tape[j] = v;
+    }
+
+    /// Put the pointer at a logical position that is already allocated.
+    pub fn place(&mut self, logical: i64) {
+        self.idx = (logical + self.org as i64) as usize;
+    }
+
+    #[inline]
+    pub fn read(&mut self) {
+        if self.inpos < self.input.len() {
+            let b = self.input[self.inpos] as u32 & self.max;
+            self.inpos += 1;
+            self.set(b);
+        } else {
+            match self.cfg.eof {
+                Eof::Zero => self.set(0),
+                Eof::Keep => {}
+                Eof::Max => self.set(self.max),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn write(&mut self) -> Result<(), Fault> {
+        if self.out.len() >= self.cfg.max_output {
+            return Err(Fault::OutputLimit { limit: self.cfg.max_output });
+        }
+        self.out.push(self.cell() as u8);
+        Ok(())
+    }
+
+    /// Value of the cell at a logical index (0 if never allocated).
+    pub fn at(&self, logical: i64) -> u32 {
+        let i = logical + self.org as i64;
+        if i < 0 || i >= self.tape.len() as i64 { 0 } else { self.tape[i as usize] }
+    }
+
+    /// Logical indices of the lowest and highest non-zero cells.
+    pub fn nonzero_extent(&self) -> Option<(i64, i64)> {
+        let lo = self.tape.iter().position(|&v| v != 0)?;
+        let hi = self.tape.iter().rposition(|&v| v != 0)?;
+        Some((lo as i64 - self.org as i64, hi as i64 - self.org as i64))
+    }
+
+    pub fn eval(&self, c: &Cond) -> (bool, i64) {
+        let v = match c.lhs {
+            Lhs::Range(a, b) => {
+                for i in a..=b {
+                    let v = self.at(i) as i64;
+                    if !c.op.apply(v, c.value) {
+                        return (false, v);
+                    }
+                }
+                return (true, c.value);
+            }
+            Lhs::Ptr => self.ptr(),
+            Lhs::Cell => self.cell() as i64,
+            Lhs::At(i) => self.at(i) as i64,
+            Lhs::Steps => self.steps as i64,
+            Lhs::OutLen => self.out.len() as i64,
+        };
+        (c.op.apply(v, c.value), v)
+    }
+
+    pub fn check_assert(&self, a: &Annotation) -> Result<(), Fault> {
+        for c in &a.conds {
+            let (ok, v) = self.eval(c);
+            if !ok {
+                return Err(Fault::AssertFailed { annotation: a.text.clone(), failed: c.text.clone(), actual: v });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_and_errors() {
+        let mut m = Machine::new(Config::default(), vec![]);
+        m.add(-1).unwrap();
+        assert_eq!(m.cell(), 255);
+        let cfg = Config { overflow: Overflow::Error, ..Config::default() };
+        let mut m = Machine::new(cfg, vec![]);
+        assert_eq!(m.add(-1), Err(Fault::Underflow { value: -1 }));
+        let cfg = Config { cells: 16, ..Config::default() };
+        let mut m = Machine::new(cfg, vec![]);
+        m.add(-1).unwrap();
+        assert_eq!(m.cell(), 65535);
+    }
+
+    #[test]
+    fn negative_tape() {
+        let mut m = Machine::new(Config::default(), vec![]);
+        assert_eq!(m.move_by(-1), Err(Fault::NegativePointer));
+        let cfg = Config { negative: true, ..Config::default() };
+        let mut m = Machine::new(cfg, vec![]);
+        m.add(5).unwrap();
+        m.move_by(-3000).unwrap();
+        m.add(7).unwrap();
+        assert_eq!(m.ptr(), -3000);
+        m.move_by(3000).unwrap();
+        assert_eq!(m.cell(), 5);
+        assert_eq!(m.at(-3000), 7);
+        assert_eq!(m.nonzero_extent(), Some((-3000, 0)));
+    }
+
+    #[test]
+    fn grows_right_and_limits() {
+        let cfg = Config { tape_limit: 2000, ..Config::default() };
+        let mut m = Machine::new(cfg, vec![]);
+        m.move_by(1500).unwrap();
+        assert_eq!(m.move_by(600), Err(Fault::TapeLimit { limit: 2000 }));
+    }
+
+    #[test]
+    fn initial_state() {
+        let mut m = Machine::new(Config::default(), vec![]);
+        m.set_initial(&[1, 2, 3], 2).unwrap();
+        assert_eq!(m.cell(), 3);
+        assert_eq!(m.at(0), 1);
+    }
+}

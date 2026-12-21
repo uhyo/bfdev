@@ -1,0 +1,62 @@
+# Test cases for the example programs. Run with: bfdev test examples
+
+[[case]]
+name = "hello"
+program = "hello.bf"
+output = "Hello World!\n"
+
+[[case]]
+name = "rev: word"
+program = "rev.bf"
+input = "stressed"
+output = "desserts"
+
+[[case]]
+name = "rev: empty input"
+program = "rev.bf"
+output = ""
+
+[[case]]
+name = "decimal: 0"
+program = "decimal.bf"
+input = "\u0000"
+output = "0\n"
+
+[[case]]
+name = "decimal: 42"
+program = "decimal.bf"
+input = "*"
+output = "42\n"
+
+[[case]]
+name = "decimal: 100"
+program = "decimal.bf"
+input = "d"
+output = "100\n"
+
+[[case]]
+name = "decimal: 255"
+program = "decimal.bf"
+input_bytes = [255]
+output = "255\n"
+
+# A fragment test: run a piece of code on a prepared tape and check the tape.
+[[case]]
+name = "divmod fragment: 123 / 10"
+code = "[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]"
+tape = [123, 0, 10]
+expect_tape = [0, 123, 7, 3, 12, 0]
+expect_ptr = 0
+
+[[case]]
+name = "copy fragment"
+code = "[->+>+<<]>>[-<<+>>]<<"
+tape = [5]
+expect_tape = [5, 5, 0]
+expect_ptr = 0
+
+[[case]]
+name = "sum-buggy fails its own assertion"
+program = "sum-buggy.bf"
+input = "34"
+expect_error = "assert_failed"
