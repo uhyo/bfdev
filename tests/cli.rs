@@ -233,3 +233,23 @@ fn annotate_handles_closed_pipe() {
     let out = child.wait_with_output().unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
 }
+
+#[test]
+fn arithmetic_in_assertions_and_conditions() {
+    let f = temp(
+        "arith.bf",
+        "{layout op=0 cl=1 sum=2}\n+>>+++<<{op + cl <= 1, sum = 3*(op+cl+2)-6, @0*10+@2 = 13}\n>+{op+cl<=1}",
+    );
+    let (v, code) = json(&["run", &f]);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["state"]["at"]["line"], 3);
+    let note = v["error"]["note"].as_str().unwrap();
+    assert!(note.contains("left side is 2") && note.contains("op(@0)=1") && note.contains("cl(@1)=1"), "{note}");
+    let (v, _) = json(&["debug", &f, "--no-asserts", "--when", "op + cl >= 2"]);
+    assert_eq!(v["stops"][0]["reason"], "condition");
+    assert_eq!(v["stops"][0]["at"]["line"], 3);
+    let bad = temp("arith-bad.bf", "{p = (1}");
+    let (v, code) = json(&["check", &bad]);
+    assert_eq!(code, 5);
+    assert_eq!(v["diagnostics"][0]["code"], "bad-annotation");
+}

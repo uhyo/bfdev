@@ -5,7 +5,8 @@
 //! A loop is balanced when its body brings the pointer back to where it entered;
 //! then the position after the loop is the position before it.
 
-use crate::source::{CmpOp, Cmd, Diag, Lhs, OpKind, Program, Rhs, Severity, NONE};
+use crate::source::{BinOp, CmpOp, Cmd, Diag, Expr, Lhs, OpKind, Program, Severity, NONE};
+use std::collections::HashSet;
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -75,6 +76,8 @@ pub struct Analysis {
 
 struct Walker<'a> {
     p: &'a Program,
+    /// `{layout}` names: in `p=NAME+k`, these are cells, not marks.
+    layout: HashSet<String>,
     syms: Vec<String>,
     marks: HashMap<String, Sp>,
     /// Display string of the pointer before / after each op (recorded walk only).
@@ -172,39 +175,44 @@ impl Walker<'_> {
                 OpKind::Assert(a) => {
                     let ann = &self.p.annots[a as usize];
                     for c in &ann.conds {
-                        match (&c.lhs, c.op, &c.rhs) {
-                            (Lhs::Ptr, CmpOp::Eq, rhs) => {
-                                let expected = match rhs {
-                                    Rhs::Int(v) => Sp::Known(*v),
-                                    Rhs::Mark(n, k) => self.marks.get(n).map(|m| m.add(*k)).unwrap_or(Sp::Unknown),
-                                };
-                                if expected == Sp::Unknown {
-                                    continue;
-                                }
-                                if diag {
-                                    if let Some(d) = s.diff(expected) {
-                                        if d != 0 {
-                                            let msg = format!(
-                                                "annotation says {}, but the pointer is statically at {} here ({:+} off)",
-                                                c.text,
-                                                self.show(s).unwrap_or_default(),
-                                                d
-                                            );
-                                            self.diags.push(Diag::new(Severity::Error, "pointer-mismatch", self.p.ops[i].pos, msg));
-                                        }
-                                    }
-                                }
-                                s = expected;
+                        let Lhs::Expr(lhs) = &c.lhs else { continue };
+                        if c.op != CmpOp::Eq {
+                            continue;
+                        }
+                        if *lhs == Expr::Ptr {
+                            // p = N, or p = F + k where F is a mark (not a layout cell)
+                            let expected = if let Some(v) = c.rhs.constant() {
+                                Sp::Known(v)
+                            } else if let Some((n, k)) = c.rhs.name_plus_const().filter(|(n, _)| !self.layout.contains(*n)) {
+                                self.marks.get(n).map(|m| m.add(k)).unwrap_or(Sp::Unknown)
+                            } else {
+                                Sp::Unknown
+                            };
+                            if expected == Sp::Unknown {
+                                continue;
                             }
-                            (Lhs::PtrMod(m), CmpOp::Eq, Rhs::Int(r)) => {
-                                if let (true, Sp::Known(x)) = (diag, s) {
-                                    if x.rem_euclid(*m) != *r {
-                                        let msg = format!("annotation says {}, but the pointer is statically at {x} here", c.text);
+                            if diag {
+                                if let Some(d) = s.diff(expected) {
+                                    if d != 0 {
+                                        let msg = format!(
+                                            "annotation says {}, but the pointer is statically at {} here ({:+} off)",
+                                            c.text,
+                                            self.show(s).unwrap_or_default(),
+                                            d
+                                        );
                                         self.diags.push(Diag::new(Severity::Error, "pointer-mismatch", self.p.ops[i].pos, msg));
                                     }
                                 }
                             }
-                            _ => {}
+                            s = expected;
+                        } else if let (Expr::Bin(BinOp::Mod, a, m), Some(r)) = (lhs, c.rhs.constant()) {
+                            // p % M = R
+                            if let (Expr::Ptr, Some(m), true, Sp::Known(x)) = (a.as_ref(), m.constant(), diag, s) {
+                                if m > 0 && x.rem_euclid(m) != r {
+                                    let msg = format!("annotation says {}, but the pointer is statically at {x} here", c.text);
+                                    self.diags.push(Diag::new(Severity::Error, "pointer-mismatch", self.p.ops[i].pos, msg));
+                                }
+                            }
                         }
                     }
                     for n in &ann.marks {
@@ -302,6 +310,7 @@ pub fn analyze(p: &Program, start_ptr: i64, allow: &[String]) -> Analysis {
     // ---- static pointer positions ----
     let mut w = Walker {
         p,
+        layout: p.layout.iter().map(|(n, _)| n.clone()).collect(),
         syms: Vec::new(),
         marks: HashMap::new(),
         before: vec![None; n],

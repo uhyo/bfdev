@@ -151,7 +151,7 @@ enum Command {
         /// Stop when exactly this many commands have run.
         #[arg(long)]
         until_step: Option<u64>,
-        /// Stop when a condition becomes true, e.g. "c==10", "p>=5", "@3!=0", "out>=4" (repeatable).
+        /// Stop when a condition becomes true, e.g. "c==10", "p>=5", "@3!=0", "out>=4", "a+b>9" (repeatable).
         #[arg(long = "when")]
         when: Vec<String>,
         /// How many stops to report before giving up.

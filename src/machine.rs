@@ -1,6 +1,6 @@
 //! Machine state and semantics shared by the fast and the step interpreter.
 
-use crate::source::{Addr, Annotation, Base, Cond, Lhs, Rhs};
+use crate::source::{Addr, Annotation, Base, Cond, Expr, Lhs};
 use std::collections::HashMap;
 use serde::Serialize;
 
@@ -392,16 +392,32 @@ impl Machine {
         }
     }
 
-    fn rhs(&self, r: &Rhs) -> Result<i64, String> {
-        match r {
-            Rhs::Int(v) => Ok(*v),
-            Rhs::Mark(n, off) => self.resolve(&Addr { base: Base::Name(n.clone()), off: *off }),
-        }
+    /// Value of an expression. A bare name is a `{layout}` cell's value, or else a mark's position.
+    pub fn value(&self, e: &Expr) -> Result<i64, String> {
+        Ok(match e {
+            Expr::Int(v) => *v,
+            Expr::Ptr => self.ptr(),
+            Expr::Cell => self.cell() as i64,
+            Expr::Steps => self.steps as i64,
+            Expr::Out => self.out.len() as i64,
+            Expr::At(a) => self.at(self.resolve(a)?) as i64,
+            Expr::Name(n) => {
+                if let Some(a) = self.names.get(n) {
+                    self.at(self.resolve(a)?) as i64
+                } else if let Some(m) = self.marks.get(n) {
+                    *m
+                } else {
+                    return Err(format!("`{n}` is not known yet (no {{mark {n}}} has run and it is not a {{layout}} name)"));
+                }
+            }
+            Expr::Neg(x) => self.value(x)?.checked_neg().ok_or("arithmetic overflow")?,
+            Expr::Bin(op, a, b) => op.apply(self.value(a)?, self.value(b)?)?,
+        })
     }
 
     /// Evaluate a condition: Ok((holds, actual value)) or Err(why it cannot be evaluated).
     pub fn eval(&self, c: &Cond) -> Result<(bool, i64), String> {
-        let want = self.rhs(&c.rhs)?;
+        let want = self.value(&c.rhs)?;
         let v = match &c.lhs {
             Lhs::Range(a, b) => {
                 let (a, b) = (self.resolve(a)?, self.resolve(b)?);
@@ -416,36 +432,69 @@ impl Machine {
                 }
                 return Ok((true, want));
             }
-            Lhs::Ptr => self.ptr(),
-            Lhs::PtrMod(m) => self.ptr().rem_euclid(*m),
-            Lhs::Cell => self.cell() as i64,
-            Lhs::At(a) => self.at(self.resolve(a)?) as i64,
-            Lhs::Steps => self.steps as i64,
-            Lhs::OutLen => self.out.len() as i64,
+            Lhs::Expr(e) => self.value(e)?,
         };
         Ok((c.op.apply(v, want), v))
     }
 
     /// A clearer description of a failed condition, where the bare value is not enough.
     fn explain(&self, c: &Cond, v: i64) -> Option<String> {
-        match (&c.lhs, &c.rhs) {
-            (Lhs::Range(a, b), _) => {
+        let want = self.value(&c.rhs).ok()?;
+        match &c.lhs {
+            Lhs::Range(a, b) => {
                 let (a, b) = (self.resolve(a).ok()?, self.resolve(b).ok()?);
-                let want = self.rhs(&c.rhs).ok()?;
                 let i = (a..=b).find(|&i| !c.op.apply(self.at(i) as i64, want))?;
                 Some(format!("cell @{i} is {v} (range @{a}..@{b})"))
             }
-            (Lhs::Ptr, Rhs::Mark(n, _)) => {
+            Lhs::Expr(Expr::Ptr) if c.rhs.name_plus_const().is_some_and(|(n, _)| !self.names.contains_key(n)) => {
+                let (n, _) = c.rhs.name_plus_const()?;
                 let m = *self.marks.get(n)?;
                 let d = v - m;
-                let rel = if d == 0 { n.clone() } else { format!("{n}{d:+}") };
+                let rel = if d == 0 { n.to_string() } else { format!("{n}{d:+}") };
                 Some(format!("the pointer is at {rel} ({v}; {n}={m})"))
             }
-            (Lhs::At(a), _) => {
-                let i = self.resolve(a).ok()?;
-                Some(format!("cell @{i} is {v}"))
+            Lhs::Expr(e) => {
+                let mut parts = Vec::new();
+                if !matches!(e, Expr::Int(_) | Expr::Ptr | Expr::Cell | Expr::Steps | Expr::Out) {
+                    parts.push(format!("left side is {v}"));
+                }
+                if c.rhs.constant().is_none() {
+                    parts.push(format!("right side is {want}"));
+                }
+                let mut cells = Vec::new();
+                self.cells_in(e, &mut cells);
+                self.cells_in(&c.rhs, &mut cells);
+                if !cells.is_empty() {
+                    parts.push(cells.join(" "));
+                }
+                (!parts.is_empty()).then(|| parts.join("; "))
             }
-            _ => None,
+        }
+    }
+
+    /// "name=@3:5"-style notes for the cells an expression reads.
+    fn cells_in(&self, e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::At(a) => {
+                if let Ok(i) = self.resolve(a) {
+                    out.push(format!("@{i}={}", self.at(i)));
+                }
+            }
+            Expr::Name(n) => {
+                if let Some(a) = self.names.get(n) {
+                    if let Ok(i) = self.resolve(a) {
+                        out.push(format!("{n}(@{i})={}", self.at(i)));
+                    }
+                } else if let Some(m) = self.marks.get(n) {
+                    out.push(format!("{n}={m}"));
+                }
+            }
+            Expr::Neg(x) => self.cells_in(x, out),
+            Expr::Bin(_, a, b) => {
+                self.cells_in(a, out);
+                self.cells_in(b, out);
+            }
+            _ => {}
         }
     }
 
