@@ -347,9 +347,7 @@ impl Exec {
                     ip += 1;
                 }
                 Ir::Assert(a) => {
-                    if m.cfg.asserts {
-                        tr!(m.check_assert(&p.annots[*a as usize]));
-                    }
+                    tr!(m.apply_annotation(&p.annots[*a as usize]));
                     ip += 1;
                 }
                 Ir::Break => bail!(Halt::Break),

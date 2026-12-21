@@ -143,7 +143,93 @@ fn config_pragma_and_flag_override() {
 fn annotate_shows_static_pointer() {
     let (v, _) = json(&["annotate", "examples/rev.bf"]);
     let lines = v["lines"].as_array().unwrap();
-    assert_eq!(lines[3]["start"], 0); // `>,[>,]`
+    assert_eq!(lines[3]["start"], "0"); // `>,[>,]`
     assert_eq!(lines[3]["end"], Value::Null);
     assert_eq!(lines[4]["start"], Value::Null); // after an unbalanced loop
+}
+
+#[test]
+fn marks_and_relative_cells_in_assertions() {
+    // a frame that moves right by one each iteration; @F+1 is checked relative to the mark
+    let f = temp("frame.bf", "+++[{mark F}>[-]<[->+<]>-{p=F+1 @F=0}]\n{@+0=0}");
+    let (v, code) = json(&["run", &f]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["state"]["marks"]["F"], 2);
+    let bad = temp("frame-bad.bf", "+[{mark F}>{p=F+2}]");
+    let (v, code) = json(&["run", &bad]);
+    assert_eq!(code, 1);
+    assert_eq!(v["error"]["kind"], "assert_failed");
+    let (v, code) = json(&["check", &bad]);
+    assert_eq!(code, 5, "{v}");
+    assert_eq!(v["diagnostics"][0]["code"], "pointer-mismatch");
+}
+
+#[test]
+fn layout_names_show_in_dumps_and_conditions() {
+    let f = temp("names.bf", "{layout F: acc=0 tmp=+1}\n{mark F}+++++[->+<]#\n>{p=F+1 tmp=5}");
+    let (v, _) = json(&["debug", &f]);
+    let s = &v["stops"][0];
+    assert_eq!(s["reason"], "marker");
+    assert_eq!(s["names"][1]["name"], "tmp");
+    assert_eq!(s["names"][1]["value"], 5);
+    let (v, _) = json(&["debug", &f, "--no-markers", "--when", "tmp>=3"]);
+    assert_eq!(v["stops"][0]["names"][1]["value"], 3);
+}
+
+#[test]
+fn break_by_comment_text() {
+    let (v, code) = json(&["debug", "examples/decimal.bf", "-i", "*", "--break", "if hundreds"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["stops"][0]["at"]["line"], 17);
+    let o = bfdev(&["debug", "examples/decimal.bf", "--break", "no such comment"]);
+    assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
+fn non_utf8_output_is_escaped() {
+    let f = temp("ff.bf", "-.");
+    let (v, _) = json(&["run", &f]);
+    assert_eq!(v["output"], "\\xff");
+    let t = temp("ff.bftest.toml", &format!("[[case]]\nprogram = \"{f}\"\noutput_bytes = [255]\n"));
+    let (v, code) = json(&["test", &t]);
+    assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+fn test_files_with_io_files_and_strict_tape() {
+    let dir = std::path::Path::new(&temp("x", "")).parent().unwrap().to_path_buf();
+    std::fs::write(dir.join("in.txt"), "hello").unwrap();
+    std::fs::write(dir.join("out.txt"), "olleh").unwrap();
+    let rev = std::fs::canonicalize("examples/rev.bf").unwrap();
+    let t = temp(
+        "io.bftest.toml",
+        &format!(
+            "[[case]]\nprogram = \"{}\"\ninput_file = \"in.txt\"\noutput_file = \"out.txt\"\n\n\
+             [[case]]\nname = \"strict\"\ncode = \"+>++\"\nexpect_tape = [1]\nrest_zero = true\n\n\
+             [[case]]\nname = \"empty\"\ncode = \"+\"\n",
+            rev.display()
+        ),
+    );
+    let (v, code) = json(&["test", &t]);
+    assert_eq!(code, 4);
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases[0]["ok"], true, "{v}");
+    assert_eq!(cases[1]["ok"], false);
+    assert!(cases[1]["failures"][0]["detail"].as_str().unwrap().contains("@0..@1"));
+    assert_eq!(cases[2]["ok"], false);
+    assert!(cases[2]["failures"][0]["detail"].as_str().unwrap().contains("checks nothing"));
+}
+
+#[test]
+fn annotate_handles_closed_pipe() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bfdev"))
+        .args(["annotate", "examples/decimal.bf"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
 }

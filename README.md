@@ -35,10 +35,13 @@ gives back portable BF.
 | `// text` | Line comment. Anything after `//` is ignored, so `.` `,` `-` in prose are safe there. |
 | `#` | Breakpoint marker. `debug` stops here; `run --dump-markers` prints the state here. |
 | `{p=3 c=0}` | Assertion, checked at run time (and statically for `p=`). |
+| `{mark F}` | Remember the current pointer position as `F` (for frames that move). |
+| `{layout F: sum=0 carry=+1}` | Names for cells, shown in state dumps and usable in assertions. |
 | `{config cells=16 eof=keep}` | The program's own semantics. Command-line flags override it. |
 
 Every other character is a comment, as in plain BF. `check` warns when a `.` `,` or `-`
-looks like punctuation inside prose (`Hello, world.` runs `,` and `.`).
+looks like punctuation inside prose (`Hello, world.` runs `,` and `.`), and when a
+`{...}` is written inside a `//` comment, where it would be ignored.
 
 ### Assertions
 
@@ -47,28 +50,64 @@ Inside `{...}`, write one or more comparisons separated by spaces:
 | Left side | Meaning |
 | --- | --- |
 | `p` | pointer position |
+| `p%N` | pointer position modulo N (for fixed-size records: `{p%9=0}`) |
 | `c` | current cell |
 | `@N` | cell N |
-| `@N:M` | every cell from N to M |
+| `@+N`, `@-N` | the cell N to the right / left of the pointer |
+| `@F+N` | the cell N to the right of mark `F` |
+| `name` or `@name` | a cell named in `{layout}` |
+| `@A:B` | every cell from A to B, each written as above (`@5:9`, `@+1:+8`, `@F+1:F+8`) |
 | `steps`, `out` | steps so far, output bytes so far |
 
-Operators are `=` (or `==`), `!=`, `<`, `<=`, `>`, `>=`. Values are integers, `0x..`
-or character literals like `'A'` and `'\n'`. Examples: `{p=4}`, `{c<10 @5:9=0}`,
-`{assert c!=','}`.
+Operators are `=` (or `==`), `!=`, `<`, `<=`, `>`, `>=`. Values are integers, `0x..`,
+character literals like `'A'` and `'\n'`, or a mark plus an offset (`p=F+3`).
+Examples: `{p=4}`, `{c<10 @5:9=0}`, `{assert c!=','}`, `{p=F+2 @+1:+6=0}`.
 
-`{p=N}` also tells the static analysis where the pointer is. After a scan loop such
-as `[>]` the position is unknown; an assertion re-anchors it.
+`{p=N}` and `{p=F+N}` also tell the static analysis where the pointer is. After a scan
+loop such as `[>]` the absolute position is unknown; an assertion re-anchors it.
+
+### Marks and moving frames
+
+Large BF programs often keep their working cells in a "frame" that moves along the
+tape (a stack, a list of records, an interpreter's code pointer). Absolute positions
+mean nothing there, so name the frame instead:
+
+```bf
+{layout F: second=-2 top=-1 flag=0 digit=+1 tmp=+2}
++[                      // main loop, one token per iteration
+  {mark F}              // the frame starts at the flag cell
+  ...
+  >>{p=F+2 @F+3:F+8=0}  // checked against this iteration's F
+  ...
+  <{p=F+1}              // the frame moved one cell right
+]
+```
+
+- At run time, `{mark F}` records the pointer and `{p=F+2}` compares against it.
+  Failures name the annotation and the actual value.
+- Statically, `check` and `annotate` count from the mark, so lines show `p=F+2` instead
+  of `p=?`, and a `{p=F+2}` that the code cannot reach is an error before running.
+- A loop whose body ends where it began is "balanced", and the position after it is
+  known. A `{p=...}` just before `]` can tell the analysis that a body returns to its
+  start even when it contains data-dependent loops (like the classic divmod).
+- `check --loops` lists every loop with its entry position and how far one iteration
+  moves the pointer, so an unintended moving loop stands out.
+- Dumps from `run`, `debug` and failed tests show the marks and every `{layout}` name
+  with its cell and value, e.g. `names: top(@11)=5 tmp(@14)=0`.
+
+`examples/brackets/brackets.bf` (a bracket-matching checker with a stack) is a complete
+program written this way.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `check FILE` | Brackets (with the position of the unmatched one), annotation syntax, lints, static pointer check. |
-| `annotate FILE` | Prints each line with the pointer position known statically at its start and end. |
+| `check FILE` | Brackets (with the position of the unmatched one), annotation syntax, lints, static pointer check. `--loops` lists loops; `--allow CODE` hides a lint. |
+| `annotate FILE` | Prints each line with the pointer position known statically at its start and end (`--rle` adds run lengths). |
 | `run FILE` | Runs the program. Output goes to stdout. On an error, the state goes to stderr. |
 | `debug FILE` | Runs to a stop and prints the state: breakpoints, `#` markers, a step number or a condition. |
-| `trace FILE` | One line per executed command, with filters and a line cap. |
-| `profile FILE` | Hottest loops (entries, iterations, steps including nested loops) and hottest lines. |
+| `trace FILE` | One line per executed command (pointer and cell shown after it), with filters and a line cap. |
+| `profile FILE` | Hottest loops (entries, iterations, steps with and without nested loops) and hottest lines. |
 | `test PATH...` | Runs `*.bftest.toml` test files. |
 | `strip FILE` | Prints portable BF. |
 
@@ -82,6 +121,7 @@ Shared options for `run`, `debug`, `trace` and `profile`:
 --max-steps N            stop after N commands
 --timeout SECONDS        wall-clock limit, 0 for none (default 10)
 --max-output BYTES       output cap (default 1 MiB)
+--tape-limit CELLS       tape size cap (default 16M cells)
 -i/--input TEXT          input, with escapes \n \t \r \0 \\ \xHH
 --input-file F, --stdin  other input sources
 --tape 5,0,3 --ptr 1     start from a prepared tape (handy for fragments)
@@ -110,6 +150,7 @@ bfdev debug prog.bf -i "42" --break 12:5 --hit 3    # third time
 bfdev debug prog.bf -i "42" --break 12 --stops 5    # the first five stops, one dump each
 bfdev debug prog.bf --until-step 1000000            # exactly after 1,000,000 commands
 bfdev debug prog.bf --when "@7>200" --when "p>=40"  # when a condition becomes true
+bfdev debug prog.bf --break "PLUS case"             # lines whose // comment contains the text
 ```
 
 Each dump says why it stopped, the next command with its source line, the loops it is
@@ -122,7 +163,9 @@ command at a time (about 140M steps/s) so that they stop at exactly the right st
 ### Step counts
 
 `steps` always counts BF commands as a plain interpreter would execute them. `[` and
-`]` count once each time they run. The optimized interpreter produces the same count
+`]` count once each time they run. Loops the optimizer runs in one go still add every
+command they stand for, so a timeout after 2 seconds can report hundreds of billions
+of steps. The optimized interpreter produces the same count
 and the same error location, which the test suite checks against the plain one on
 200,000 random programs.
 
@@ -157,8 +200,24 @@ input = "34"
 expect_error = "assert_failed"
 ```
 
-A file may set `program = "..."` and `[config]` (same keys as `{config}`) for all its
-cases. `bfdev test` with a directory runs every `*.bftest.toml` under it.
+Keys of a case:
+
+| Key | Meaning |
+| --- | --- |
+| `name` | shown in the report; `--filter` matches it |
+| `program` / `code` | a file (relative to the test file) or inline code |
+| `input` / `input_bytes` / `input_file` | the program's input |
+| `output` / `output_bytes` / `output_file` | the expected output |
+| `tape`, `ptr` | start from these cells and this pointer position |
+| `expect_tape` | cells from @0 on; only these are compared unless `rest_zero = true` |
+| `expect_ptr` | the pointer at the end |
+| `expect_error` | a runtime error kind, e.g. `assert_failed`, `negative_pointer` |
+| `config` | semantics for this case |
+
+A case must check at least one thing. A file may set `program = "..."` and
+`[config]` (same keys as `{config}`) for all its cases. `bfdev test` with a directory
+runs every `*.bftest.toml` under it. Output that is not valid UTF-8 is shown with
+escapes such as `\xff`.
 
 ## Debugging walkthrough
 
@@ -166,8 +225,8 @@ cases. `bfdev test` with a directory runs every `*.bftest.toml` under it.
 
 ```console
 $ bfdev run examples/sum-buggy.bf -i 34
-bfdev: error: assertion {p=2 @1<10} failed: `@1<10` but actual value is 12
 == error at examples/sum-buggy.bf:7:1 (step 70)
+error: assertion {p=2 @1<10} failed: `@1<10` but actual value is 12
     7 | {p=2 @1<10}             // @1 should now be a number 0..9
       | ^ next: {assert}
 ptr=2 cell=0
@@ -189,9 +248,12 @@ The counter is 5, not 6: line 5 has one `+` too few.
 
 ## Tips for writing large programs
 
-- Write the memory layout as a comment at the top, and put `{p=N}` after anything that
-  moves the pointer by an unknown amount. Run `bfdev annotate` to see where the pointer
-  is on every line.
+- Write the memory layout with `{layout}` at the top, and put `{p=N}` (or `{p=F+N}`)
+  after anything that moves the pointer by an unknown amount. Run `bfdev annotate` to
+  see where the pointer is on every line, and `bfdev annotate --rle` to see each line's
+  run lengths (`29- 2>`) when counting long runs by eye.
+- In code that moves, `{mark F}` at the top of the loop and `{p=F+N}` plus
+  `{@F+1:F+8=0}`-style checks of the frame catch off-by-one moves where they happen.
 - Build routines as fragments and test each one with `code`, `tape` and `expect_tape`
   before pasting it into the program.
 - Put comments after `//`. Bare prose is legal BF comment text, but punctuation in it

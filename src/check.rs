@@ -1,15 +1,59 @@
 //! Static analysis: lints and static pointer tracking.
+//!
+//! The pointer is tracked as a known cell index, as an offset from a symbol
+//! (a `{mark F}` or the entry of a loop whose position is unknown), or as unknown.
+//! A loop is balanced when its body brings the pointer back to where it entered;
+//! then the position after the loop is the position before it.
 
-use crate::source::{CmpOp, Cmd, Diag, Lhs, OpKind, Program, Severity, NONE};
+use crate::source::{CmpOp, Cmd, Diag, Lhs, OpKind, Program, Rhs, Severity, NONE};
 use serde::Serialize;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sp {
+    Known(i64),
+    Sym(u32, i64),
+    Unknown,
+}
+
+impl Sp {
+    fn add(self, d: i64) -> Sp {
+        match self {
+            Sp::Known(x) => Sp::Known(x + d),
+            Sp::Sym(s, o) => Sp::Sym(s, o + d),
+            Sp::Unknown => Sp::Unknown,
+        }
+    }
+    /// self - other, when both are counted from the same place.
+    fn diff(self, other: Sp) -> Option<i64> {
+        match (self, other) {
+            (Sp::Known(a), Sp::Known(b)) => Some(a - b),
+            (Sp::Sym(r, a), Sp::Sym(q, b)) if r == q => Some(a - b),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Serialize, Clone)]
 pub struct LinePtr {
     pub line: u32,
-    /// Pointer position before the first command on the line, if statically known.
-    pub start: Option<i64>,
-    /// Pointer position after the last command on the line, if statically known.
-    pub end: Option<i64>,
+    /// Pointer before the first command on the line: a number, "F+3" (relative to a
+    /// mark), "L12+3" (relative to where the loop on line 12 started), or null.
+    pub start: Option<String>,
+    pub end: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct LoopInfo {
+    pub line: u32,
+    pub col: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Pointer when the loop is entered.
+    pub entry: Option<String>,
+    /// Net pointer movement of one iteration, if known.
+    pub net: Option<i64>,
+    pub balanced: bool,
 }
 
 #[derive(Serialize)]
@@ -25,56 +69,163 @@ pub struct Stats {
 pub struct Analysis {
     pub diags: Vec<Diag>,
     pub lines: Vec<LinePtr>,
+    pub loops: Vec<LoopInfo>,
     pub stats: Stats,
 }
 
-fn anchor(p: &Program, a: u32) -> Option<i64> {
-    p.annots[a as usize]
-        .conds
-        .iter()
-        .find(|c| c.lhs == Lhs::Ptr && c.op == CmpOp::Eq)
-        .map(|c| c.value)
+struct Walker<'a> {
+    p: &'a Program,
+    syms: Vec<String>,
+    marks: HashMap<String, Sp>,
+    /// Display string of the pointer before / after each op (recorded walk only).
+    before: Vec<Option<String>>,
+    after: Vec<Option<String>>,
+    diags: Vec<Diag>,
+    loops: Vec<LoopInfo>,
 }
 
-/// Pass 1: is each loop balanced (pointer returns to where it entered)?
-fn balance(p: &Program) -> Vec<bool> {
-    // net movement of a loop body, None if unknown
-    fn net(p: &Program, open: usize, bal: &mut Vec<bool>) -> Option<i64> {
-        let close = p.jump[open] as usize;
-        let mut d = Some(0i64);
-        let mut j = open + 1;
-        while j < close {
-            match p.ops[j].kind {
-                OpKind::Cmd(Cmd::Left) => d = d.map(|x| x - 1),
-                OpKind::Cmd(Cmd::Right) => d = d.map(|x| x + 1),
-                OpKind::Cmd(Cmd::Open) => {
-                    let inner = net(p, j, bal);
-                    if inner != Some(0) {
-                        d = None;
+impl Walker<'_> {
+    fn fresh(&mut self, name: String) -> Sp {
+        self.syms.push(name);
+        Sp::Sym(self.syms.len() as u32 - 1, 0)
+    }
+
+    fn show(&self, s: Sp) -> Option<String> {
+        let rel = |name: &str, o: i64| match o {
+            0 => name.to_string(),
+            o if o > 0 => format!("{name}+{o}"),
+            o => format!("{name}{o}"),
+        };
+        match s {
+            Sp::Known(x) => Some(x.to_string()),
+            Sp::Unknown => None,
+            Sp::Sym(r, o) => {
+                // Prefer a mark name that is counted from the same symbol.
+                let mut best: Option<(&String, i64)> = None;
+                for (n, m) in &self.marks {
+                    if let Sp::Sym(q, mo) = m {
+                        if *q == r && best.is_none_or(|(b, bo)| ((o - mo).abs(), n) < ((o - bo).abs(), b)) {
+                            best = Some((n, *mo));
+                        }
                     }
-                    j = p.jump[j] as usize;
                 }
-                OpKind::Assert(a) if anchor(p, a).is_some() => d = None,
+                Some(match best {
+                    Some((n, mo)) => rel(n, o - mo),
+                    None => rel(&self.syms[r as usize], o),
+                })
+            }
+        }
+    }
+
+    /// `record`: store display positions. `diag`: report mismatches (the start state is
+    /// a true one, e.g. the first iteration of a loop entered from a known position).
+    fn walk(&mut self, from: usize, to: usize, mut s: Sp, record: bool, diag: bool) -> Sp {
+        let mut i = from;
+        while i < to {
+            if record {
+                self.before[i] = self.show(s);
+            }
+            match self.p.ops[i].kind {
+                OpKind::Cmd(Cmd::Left) => s = s.add(-1),
+                OpKind::Cmd(Cmd::Right) => s = s.add(1),
+                OpKind::Cmd(Cmd::Open) => {
+                    let close = self.p.jump[i] as usize;
+                    let line = self.p.ops[i].pos.line;
+                    let col = self.p.ops[i].pos.col;
+                    let same_line = self.p.ops.iter().filter(|o| o.pos.line == line && o.kind == OpKind::Cmd(Cmd::Open)).count() > 1;
+                    let lname = if same_line { format!("L{line}:{col}") } else { format!("L{line}") };
+                    let entry = if s == Sp::Unknown { self.fresh(lname.clone()) } else { s };
+                    let saved = self.marks.clone();
+                    let end = self.walk(i + 1, close, entry, false, diag);
+                    let balanced = end == entry;
+                    if record {
+                        self.marks = saved.clone();
+                        let start = if balanced { entry } else { self.fresh(lname) };
+                        let entry_str = self.show(entry);
+                        self.after[i] = self.show(start);
+                        let idx = self.loops.len();
+                        self.loops.push(LoopInfo {
+                            line,
+                            col,
+                            label: self.p.loop_label(i),
+                            entry: entry_str,
+                            net: end.diff(entry),
+                            balanced,
+                        });
+                        let e = self.walk(i + 1, close, start, true, true);
+                        if !balanced {
+                            self.loops[idx].net = e.diff(start);
+                        }
+                        self.before[close] = self.show(e);
+                    }
+                    if !balanced {
+                        // Marks set inside an unbalanced loop are not reliable afterwards.
+                        self.marks = saved;
+                    }
+                    s = if balanced { entry } else { Sp::Unknown };
+                    if record {
+                        self.after[close] = self.show(s);
+                    }
+                    i = close + 1;
+                    continue;
+                }
+                OpKind::Assert(a) => {
+                    let ann = &self.p.annots[a as usize];
+                    for c in &ann.conds {
+                        match (&c.lhs, c.op, &c.rhs) {
+                            (Lhs::Ptr, CmpOp::Eq, rhs) => {
+                                let expected = match rhs {
+                                    Rhs::Int(v) => Sp::Known(*v),
+                                    Rhs::Mark(n, k) => self.marks.get(n).map(|m| m.add(*k)).unwrap_or(Sp::Unknown),
+                                };
+                                if expected == Sp::Unknown {
+                                    continue;
+                                }
+                                if diag {
+                                    if let Some(d) = s.diff(expected) {
+                                        if d != 0 {
+                                            let msg = format!(
+                                                "annotation says {}, but the pointer is statically at {} here ({:+} off)",
+                                                c.text,
+                                                self.show(s).unwrap_or_default(),
+                                                d
+                                            );
+                                            self.diags.push(Diag::new(Severity::Error, "pointer-mismatch", self.p.ops[i].pos, msg));
+                                        }
+                                    }
+                                }
+                                s = expected;
+                            }
+                            (Lhs::PtrMod(m), CmpOp::Eq, Rhs::Int(r)) => {
+                                if let (true, Sp::Known(x)) = (diag, s) {
+                                    if x.rem_euclid(*m) != *r {
+                                        let msg = format!("annotation says {}, but the pointer is statically at {x} here", c.text);
+                                        self.diags.push(Diag::new(Severity::Error, "pointer-mismatch", self.p.ops[i].pos, msg));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for n in &ann.marks {
+                        if s == Sp::Unknown {
+                            s = self.fresh(n.clone());
+                        }
+                        self.marks.insert(n.clone(), s);
+                    }
+                }
                 _ => {}
             }
-            j += 1;
+            if record {
+                self.after[i] = self.show(s);
+            }
+            i += 1;
         }
-        bal[open] = d == Some(0);
-        d
+        s
     }
-    let mut bal = vec![false; p.ops.len()];
-    let mut j = 0;
-    while j < p.ops.len() {
-        if let OpKind::Cmd(Cmd::Open) = p.ops[j].kind {
-            net(p, j, &mut bal);
-            j = p.jump[j] as usize;
-        }
-        j += 1;
-    }
-    bal
 }
 
-pub fn analyze(p: &Program, start_ptr: i64) -> Analysis {
+pub fn analyze(p: &Program, start_ptr: i64, allow: &[String]) -> Analysis {
     let mut diags = p.diags.clone();
     let ops = &p.ops;
     let n = ops.len();
@@ -86,14 +237,14 @@ pub fn analyze(p: &Program, start_ptr: i64) -> Analysis {
         assertions: p.annots.len(),
         markers: ops.iter().filter(|o| matches!(o.kind, OpKind::Marker)).count(),
     };
-    let mut lines: Vec<LinePtr> = Vec::new();
     if p.has_errors() {
-        return Analysis { diags, lines, stats };
+        diags.retain(|d| !allow.iter().any(|a| a == d.code));
+        return Analysis { diags, lines: Vec::new(), loops: Vec::new(), stats };
     }
 
     // ---- lints ----
     let prev_cmd = |i: usize| -> Option<usize> { (0..i).rev().find(|&j| matches!(ops[j].kind, OpKind::Cmd(_))) };
-    let mut seen_effect = false; // has any +,-,, run before (in program order)?
+    let mut seen_effect = false;
     for i in 0..n {
         let OpKind::Cmd(c) = ops[i].kind else { continue };
         match c {
@@ -126,17 +277,16 @@ pub fn analyze(p: &Program, start_ptr: i64) -> Analysis {
             Cmd::Inc | Cmd::Dec | Cmd::In => seen_effect = true,
             _ => {}
         }
-        if let Some(j) = prev_cmd(i) {
-            if let OpKind::Cmd(pc) = ops[j].kind {
+        if i > 0 && ops[i - 1].pos.line == ops[i].pos.line {
+            if let OpKind::Cmd(pc) = ops[i - 1].kind {
                 let cancel = matches!((pc, c), (Cmd::Inc, Cmd::Dec) | (Cmd::Dec, Cmd::Inc) | (Cmd::Left, Cmd::Right) | (Cmd::Right, Cmd::Left));
-                if cancel && j + 1 == i {
-                    diags.push(Diag::new(Severity::Info, "cancelling-ops", ops[j].pos, format!("`{}{}` cancels out", pc.ch(), c.ch())));
+                if cancel {
+                    diags.push(Diag::new(Severity::Info, "cancelling-ops", ops[i - 1].pos, format!("`{}{}` cancels out", pc.ch(), c.ch())));
                 }
             }
         }
     }
 
-    // ---- depth ----
     let mut depth = 0usize;
     for op in ops {
         match op.kind {
@@ -149,47 +299,19 @@ pub fn analyze(p: &Program, start_ptr: i64) -> Analysis {
         }
     }
 
-    // ---- pass 2: static pointer positions ----
-    let bal = balance(p);
-    let mut cur = Some(start_ptr);
-    let mut stack: Vec<Option<i64>> = Vec::new();
-    let mut before = vec![None; n];
-    let mut after = vec![None; n];
-    for i in 0..n {
-        before[i] = cur;
-        match ops[i].kind {
-            OpKind::Cmd(Cmd::Left) => cur = cur.map(|x| x - 1),
-            OpKind::Cmd(Cmd::Right) => cur = cur.map(|x| x + 1),
-            OpKind::Cmd(Cmd::Open) => {
-                stack.push(cur);
-                if !bal[i] {
-                    cur = None;
-                }
-            }
-            OpKind::Cmd(Cmd::Close) => {
-                let entry = stack.pop().flatten();
-                let o = p.jump[i] as usize;
-                cur = if bal[o] { entry } else { None };
-            }
-            OpKind::Assert(a) => {
-                if let Some(v) = anchor(p, a) {
-                    if let Some(x) = cur {
-                        if x != v {
-                            diags.push(Diag::new(
-                                Severity::Error,
-                                "pointer-mismatch",
-                                ops[i].pos,
-                                format!("annotation says p={v}, but the pointer is statically at {x} here"),
-                            ));
-                        }
-                    }
-                    cur = Some(v);
-                }
-            }
-            _ => {}
-        }
-        after[i] = cur;
-    }
+    // ---- static pointer positions ----
+    let mut w = Walker {
+        p,
+        syms: Vec::new(),
+        marks: HashMap::new(),
+        before: vec![None; n],
+        after: vec![None; n],
+        diags: Vec::new(),
+        loops: Vec::new(),
+    };
+    w.walk(0, n, Sp::Known(start_ptr), true, true);
+    diags.append(&mut w.diags);
+
     let mut first: Vec<Option<usize>> = vec![None; p.lines.len()];
     let mut last: Vec<Option<usize>> = vec![None; p.lines.len()];
     for (i, op) in ops.iter().enumerate() {
@@ -199,42 +321,105 @@ pub fn analyze(p: &Program, start_ptr: i64) -> Analysis {
         }
         last[l] = Some(i);
     }
+    let mut lines = Vec::new();
     for l in 0..p.lines.len() {
         if let (Some(f), Some(e)) = (first[l], last[l]) {
-            lines.push(LinePtr { line: l as u32 + 1, start: before[f], end: after[e] });
+            lines.push(LinePtr { line: l as u32 + 1, start: w.before[f].clone(), end: w.after[e].clone() });
         }
     }
+    let mut loops = w.loops;
+    loops.sort_by_key(|l| (l.line, l.col));
+    diags.retain(|d| !allow.iter().any(|a| a == d.code));
     diags.sort_by_key(|d| (d.line, d.col));
-    Analysis { diags, lines, stats }
+    diags.dedup_by(|a, b| (a.line, a.col, a.code, &a.message) == (b.line, b.col, b.code, &b.message));
+    Analysis { diags, lines, loops, stats }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn lines(src: &str) -> Vec<(u32, Option<String>, Option<String>)> {
+        let p = Program::parse("t", src);
+        analyze(&p, 0, &[]).lines.into_iter().map(|l| (l.line, l.start, l.end)).collect()
+    }
+
+    fn s(x: &str) -> Option<String> {
+        Some(x.to_string())
+    }
+
     #[test]
     fn tracks_pointer_through_balanced_loops() {
-        let p = Program::parse("t", ">>\n[->+<]\n>\n[>]\n{p=10}<\n");
-        let a = analyze(&p, 0);
-        let s: Vec<_> = a.lines.iter().map(|l| (l.line, l.start, l.end)).collect();
-        assert_eq!(s, vec![(1, Some(0), Some(2)), (2, Some(2), Some(2)), (3, Some(2), Some(3)), (4, Some(3), None), (5, None, Some(9))]);
+        assert_eq!(
+            lines(">>\n[->+<]\n>\n[>]\n{p=10}<\n"),
+            vec![(1, s("0"), s("2")), (2, s("2"), s("2")), (3, s("2"), s("3")), (4, s("3"), None), (5, None, s("9"))]
+        );
+    }
+
+    #[test]
+    fn loops_with_unbalanced_inner_loops_stay_known_when_anchored() {
+        // the outer loop ends with an anchor back at its entry, so it is balanced
+        let l = lines(">[-]<\n[>[>]{p=5}<<<<<]\n>");
+        assert_eq!(l[1], (2, s("0"), s("0")));
+        assert_eq!(l[2], (3, s("0"), s("1")));
+    }
+
+    #[test]
+    fn unknown_entry_becomes_relative() {
+        // after a scan loop, a balanced loop is tracked relative to where it started
+        let l = lines("[>]\n[\n->>+<<\n]");
+        assert_eq!(l[2], (3, s("L2"), s("L2")));
+    }
+
+    #[test]
+    fn marks_give_relative_positions_and_checks() {
+        let p = Program::parse("t", "[>]{mark F}\n>>{p=F+2}\n>{p=F+2}");
+        let a = analyze(&p, 0, &[]);
+        assert_eq!(a.lines[1].end, s("F+2"));
+        let bad: Vec<_> = a.diags.iter().filter(|d| d.code == "pointer-mismatch").map(|d| d.line).collect();
+        assert_eq!(bad, vec![3]);
+    }
+
+    #[test]
+    fn moving_frame_loop_reports_net_movement() {
+        let p = Program::parse("t", "+[{mark F}>>+<{p=F+1}]");
+        let a = analyze(&p, 0, &[]);
+        assert_eq!(a.loops[0].net, Some(1));
+        assert!(!a.loops[0].balanced);
+        assert!(a.diags.iter().all(|d| d.code != "pointer-mismatch"), "{:?}", a.diags);
+    }
+
+    #[test]
+    fn absolute_anchor_inside_unbalanced_loop_is_checked_on_first_iteration() {
+        let p = Program::parse("t", "+[>+<{p=1}-]");
+        let a = analyze(&p, 0, &[]);
+        assert_eq!(a.diags.iter().filter(|d| d.code == "pointer-mismatch").count(), 1, "{:?}", a.diags);
+    }
+
+    #[test]
+    fn modulo_assertion_is_checked() {
+        let p = Program::parse("t", ">>>{p%3=1}");
+        let a = analyze(&p, 0, &[]);
+        assert!(a.diags.iter().any(|d| d.code == "pointer-mismatch"));
     }
 
     #[test]
     fn flags_mismatched_pointer_assertion() {
         let p = Program::parse("t", ">>{p=1}");
-        let a = analyze(&p, 0);
+        let a = analyze(&p, 0, &[]);
         assert!(a.diags.iter().any(|d| d.code == "pointer-mismatch"));
     }
 
     #[test]
     fn lints() {
-        let p = Program::parse("t", "[comment]+[-][.]+-[]");
-        let a = analyze(&p, 0);
+        let p = Program::parse("t", "[comment]+[-][.]+-[]\n<\n>");
+        let a = analyze(&p, 0, &[]);
         let codes: Vec<_> = a.diags.iter().map(|d| d.code).collect();
         assert!(codes.contains(&"leading-loop"));
         assert!(codes.contains(&"dead-loop"));
         assert!(codes.contains(&"empty-loop"));
-        assert!(codes.contains(&"cancelling-ops"));
+        assert_eq!(codes.iter().filter(|c| **c == "cancelling-ops").count(), 1, "only on the same line");
+        let a = analyze(&p, 0, &["cancelling-ops".to_string()]);
+        assert!(a.diags.iter().all(|d| d.code != "cancelling-ops"));
     }
 }
