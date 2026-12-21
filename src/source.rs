@@ -135,12 +135,18 @@ pub enum Expr {
     Steps,
     /// `out`: number of output bytes so far
     Out,
+    /// `read`: number of input bytes read so far
+    Read,
+    /// `last`: the last byte read (-1 before the first read, or after reading past the end)
+    Last,
     /// `@N`, `@+1`, `@F+3`, `@name`: the value of one cell
     At(Addr),
     /// A bare name: the value of a `{layout}` cell, or else the position of a `{mark}`.
     Name(String),
     Neg(Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
+    /// `(a<b)` inside parentheses: 1 when true, 0 when false
+    Cmp(CmpOp, Box<Expr>, Box<Expr>),
 }
 
 impl Expr {
@@ -150,7 +156,22 @@ impl Expr {
             Expr::Int(v) => Some(*v),
             Expr::Neg(e) => e.constant()?.checked_neg(),
             Expr::Bin(op, a, b) => op.apply(a.constant()?, b.constant()?).ok(),
+            Expr::Cmp(op, a, b) => Some(op.apply(a.constant()?, b.constant()?) as i64),
             _ => None,
+        }
+    }
+
+    /// Bare names used in the expression.
+    pub fn names(&self, out: &mut Vec<String>) {
+        match self {
+            Expr::Name(n) => out.push(n.clone()),
+            Expr::At(Addr { base: Base::Name(n), .. }) => out.push(n.clone()),
+            Expr::Neg(e) => e.names(out),
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+                a.names(out);
+                b.names(out);
+            }
+            _ => {}
         }
     }
 
@@ -218,8 +239,8 @@ pub struct Annotation {
     pub pos: Pos,
     pub text: String,
     pub conds: Vec<Cond>,
-    /// `{mark F}`: record the pointer position under this name.
-    pub marks: Vec<String>,
+    /// `{mark F}` or `{mark F=p-3}`: record a position under this name.
+    pub marks: Vec<(String, Option<Expr>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -272,7 +293,7 @@ pub struct Program {
 pub const NONE: u32 = u32::MAX;
 
 pub enum Annotated {
-    Assert(Vec<Cond>, Vec<String>),
+    Assert(Vec<Cond>, Vec<(String, Option<Expr>)>),
     Config(Vec<(String, String)>),
     Layout(Vec<(String, Addr)>),
 }
@@ -347,7 +368,7 @@ fn is_ident(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-const RESERVED: [&str; 10] = ["p", "ptr", "c", "cell", "steps", "out", "mark", "assert", "config", "layout"];
+pub const RESERVED: [&str; 12] = ["p", "ptr", "c", "cell", "steps", "out", "read", "last", "mark", "assert", "config", "layout"];
 
 pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     let toks = tokenize(text);
@@ -396,11 +417,15 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     let mut i = if toks[0] == "assert" { 1 } else { 0 };
     while i < toks.len() {
         if toks[i] == "mark" {
-            let n = toks.get(i + 1).ok_or("`mark` needs a name, e.g. {mark F}")?;
-            if !is_ident(n) || RESERVED.contains(&n.as_str()) {
+            let t = toks.get(i + 1).ok_or("`mark` needs a name, e.g. {mark F} or {mark F=p-3}")?;
+            let (n, e) = match t.split_once('=') {
+                Some((n, e)) => (n, Some(parse_expr(e).map_err(|err| format!("`mark {t}`: {err}"))?)),
+                None => (t.as_str(), None),
+            };
+            if !is_ident(n) || RESERVED.contains(&n) {
                 return Err(format!("`{n}` cannot be used as a mark name"));
             }
-            marks.push(n.clone());
+            marks.push((n.to_string(), e));
             i += 2;
             continue;
         }
@@ -499,6 +524,41 @@ impl ExprParser {
         self.c.get(self.i).copied()
     }
 
+    /// A sum, optionally compared with another: `(a<b)` is 1 or 0.
+    fn cmp(&mut self) -> Result<Expr, String> {
+        let a = self.sum()?;
+        let two = |p: &Self, c: char| p.c.get(p.i + 1) == Some(&c);
+        let op = match self.peek() {
+            Some('=') => {
+                self.i += if two(self, '=') { 2 } else { 1 };
+                CmpOp::Eq
+            }
+            Some('!') if two(self, '=') => {
+                self.i += 2;
+                CmpOp::Ne
+            }
+            Some('<') if two(self, '=') => {
+                self.i += 2;
+                CmpOp::Le
+            }
+            Some('>') if two(self, '=') => {
+                self.i += 2;
+                CmpOp::Ge
+            }
+            Some('<') => {
+                self.i += 1;
+                CmpOp::Lt
+            }
+            Some('>') => {
+                self.i += 1;
+                CmpOp::Gt
+            }
+            _ => return Ok(a),
+        };
+        let b = self.sum()?;
+        Ok(Expr::Cmp(op, Box::new(a), Box::new(b)))
+    }
+
     fn sum(&mut self) -> Result<Expr, String> {
         let mut e = self.product()?;
         while let Some(op @ ('+' | '-')) = self.peek() {
@@ -554,7 +614,7 @@ impl ExprParser {
             None => Err("missing value".into()),
             Some('(') => {
                 self.i += 1;
-                let e = self.sum()?;
+                let e = self.cmp()?;
                 if self.peek() != Some(')') {
                     return Err("missing `)`".into());
                 }
@@ -608,6 +668,8 @@ impl ExprParser {
                     "c" | "cell" => Expr::Cell,
                     "steps" => Expr::Steps,
                     "out" => Expr::Out,
+                    "read" => Expr::Read,
+                    "last" => Expr::Last,
                     _ => Expr::Name(w),
                 })
             }
@@ -647,7 +709,7 @@ fn split_name(s: &str) -> Option<(String, i64)> {
     Some((n.to_string(), off))
 }
 
-fn parse_addr(a: &str) -> Result<Addr, String> {
+pub fn parse_addr(a: &str) -> Result<Addr, String> {
     let a = a.trim();
     if a.starts_with('+') || a.starts_with('-') {
         return Ok(Addr { base: Base::Ptr, off: parse_i64(a)? });
@@ -981,7 +1043,11 @@ mod tests {
         let p = Program::parse("t", "{layout F: T=-1 N=+1}{mark F p=F+0 @+1:+8=0 T>=2 p%9=0}");
         assert!(p.diags.is_empty(), "{:?}", p.diags);
         assert_eq!(p.layout[0], ("T".to_string(), Addr { base: Base::Name("F".into()), off: -1 }));
-        assert_eq!(p.annots[0].marks, vec!["F".to_string()]);
+        assert_eq!(p.annots[0].marks, vec![("F".to_string(), None)]);
+        let q = Program::parse("t", "{mark G=p-3 (a<2)+(b=1)<=1 last='x'}");
+        assert!(q.diags.is_empty(), "{:?}", q.diags);
+        assert_eq!(q.annots[0].marks[0].0, "G");
+        assert!(q.annots[0].marks[0].1.is_some());
         assert_eq!(p.annots[0].conds[0].rhs.name_plus_const(), Some(("F", 0)));
         assert_eq!(
             p.annots[0].conds[3].lhs,

@@ -253,3 +253,93 @@ fn arithmetic_in_assertions_and_conditions() {
     assert_eq!(code, 5);
     assert_eq!(v["diagnostics"][0]["code"], "bad-annotation");
 }
+
+#[test]
+fn region_tests_run_part_of_a_program() {
+    let prog = temp(
+        "region.bf",
+        "{layout F: a=0 b=+1}\n,                    // read\n[->+<]               // move a to b\n{mark G}{p=G}\n>.                   // print b\n",
+    );
+    let t = temp(
+        "region.bftest.toml",
+        &format!(
+            r#"program = "{prog}"
+[[case]]
+name = "move only"
+from = "move a to b"
+until = "print b"
+marks = {{ F = 3 }}
+ptr = 3
+tape_at = {{ a = 7, "F+1" = 2 }}
+expect_at = {{ b = 9, "3" = 0 }}
+expect_ptr = 3
+
+[[case]]
+name = "ambiguous text"
+from = "b"
+expect_ptr = 0
+
+[[case]]
+name = "line numbers"
+from = 3
+until = "{{mark G}}"
+tape = [5]
+expect_at = {{ "1" = 5 }}
+"#
+        ),
+    );
+    let (v, code) = json(&["test", &t]);
+    assert_eq!(code, 4, "{v}");
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases[0]["ok"], true, "{v}");
+    assert!(cases[1]["failures"][0]["detail"].as_str().unwrap().contains("is on 3 lines"), "{v}");
+    assert_eq!(cases[2]["ok"], true, "{v}");
+}
+
+#[test]
+fn expect_at_reports_named_cells() {
+    let t = temp(
+        "at.bftest.toml",
+        r#"[[case]]
+code = "{layout x=2} >>+++"
+expect_at = { x = 4 }
+"#,
+    );
+    let (v, code) = json(&["test", &t]);
+    assert_eq!(code, 4);
+    let f = &v["cases"][0]["failures"][0];
+    assert_eq!(f["expected"], "x(@2)=4");
+    assert_eq!(f["actual"], "x(@2)=3");
+}
+
+#[test]
+fn debug_says_when_a_breakpoint_is_never_reached() {
+    let f = temp("never.bf", "+[-]\n>[\n+ // skipped\n]\n");
+    let o = bfdev(&["debug", &f, "--break", "skipped"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("never reached --break skipped"), "{text}");
+    let o = bfdev(&["debug", &f, "--when", "c=5"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("--when c=5 never became true"));
+}
+
+#[test]
+fn dumps_show_input_and_the_latest_frame() {
+    let f = temp(
+        "frames.bf",
+        "{layout A: x=0}\n{layout B: y=0}\n,>,{mark A}>{mark B}#\n",
+    );
+    let o = bfdev(&["debug", &f, "-i", "ab"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("input: 2 of 2 bytes read, last byte read \"b\""), "{text}");
+    assert!(text.contains("names [frame B]: y(@2)=0 (+1 of other marks: --all-names)"), "{text}");
+    let o = bfdev(&["debug", &f, "-i", "ab", "--all-names"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("names: x(@1)=98 y(@2)=0"));
+}
+
+#[test]
+fn strip_notes_dropped_config() {
+    let f = temp("cfg.bf", "{config cells=16}+.");
+    let o = bfdev(&["strip", &f]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "+.");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cells=16"));
+}

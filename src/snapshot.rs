@@ -4,6 +4,10 @@ use crate::machine::{Fault, Machine};
 use crate::source::Program;
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// `--all-names`: list every layout name in text dumps, not only those of the current frame.
+pub static ALL_NAMES: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Window {
@@ -62,6 +66,9 @@ pub struct NamedCell {
     pub name: String,
     pub cell: i64,
     pub value: u32,
+    /// The mark the name is relative to (none for names at fixed cells).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -80,6 +87,12 @@ pub struct Snapshot {
     pub tape: TapeView,
     pub output: OutView,
     pub input_consumed: usize,
+    pub input_len: usize,
+    /// The byte the last `,` read; -1 before any read and at the end of the input.
+    pub last_read: i64,
+    /// The mark set most recently.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_mark: Option<String>,
     /// Positions recorded by `{mark NAME}`.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub marks: serde_json::Map<String, Value>,
@@ -152,6 +165,9 @@ pub fn snapshot(p: &Program, m: &Machine, pc: Option<usize>, reason: &str, detai
         tape: TapeView { start: a, cells, nonzero_extent: m.nonzero_extent().map(|(x, y)| [x, y]) },
         output: OutView { len: out.len(), tail: escape_bytes(&out[tail_start..]), truncated: tail_start > 0 },
         input_consumed: m.inpos,
+        input_len: m.input.len(),
+        last_read: m.last_in,
+        last_mark: m.last_mark.clone(),
         marks: marks_json(m),
         names: names_of(p, m),
         error: fault.map(fault_json),
@@ -168,8 +184,25 @@ fn marks_json(m: &Machine) -> serde_json::Map<String, Value> {
 fn names_of(p: &Program, m: &Machine) -> Vec<NamedCell> {
     p.layout
         .iter()
-        .filter_map(|(n, a)| m.resolve(a).ok().map(|c| NamedCell { name: n.clone(), cell: c, value: m.at(c) }))
+        .filter_map(|(n, a)| m.resolve(a).ok().map(|c| NamedCell { name: n.clone(), cell: c, value: m.at(c), mark: root_mark(m, a) }))
         .collect()
+}
+
+/// The mark a layout address hangs off, following layout names that refer to other names.
+fn root_mark(m: &Machine, a: &crate::source::Addr) -> Option<String> {
+    let mut a = a.clone();
+    for _ in 0..10 {
+        match &a.base {
+            crate::source::Base::Name(n) => {
+                if m.marks.contains_key(n) {
+                    return Some(n.clone());
+                }
+                a = m.names.get(n)?.clone();
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// `248` -> `248(-8)` for values in the upper half of the cell range.
@@ -211,8 +244,18 @@ pub fn render(s: &Snapshot, file: &str) -> String {
         o += &format!("marks: {}\n", ms.join(" "));
     }
     if !s.names.is_empty() {
-        let ns: Vec<String> = s.names.iter().map(|n| format!("{}(@{})={}", n.name, n.cell, val(n.value, s.max))).collect();
-        o += &format!("names: {}\n", ns.join(" "));
+        // Names of other frames are usually noise: show fixed names and those of the latest mark.
+        let all = ALL_NAMES.load(Ordering::Relaxed);
+        let shown: Vec<&NamedCell> =
+            s.names.iter().filter(|n| all || n.mark.is_none() || n.mark == s.last_mark).collect();
+        let ns: Vec<String> = shown.iter().map(|n| format!("{}(@{})={}", n.name, n.cell, val(n.value, s.max))).collect();
+        let hidden = s.names.len() - shown.len();
+        let more = if hidden > 0 { format!(" (+{hidden} of other marks: --all-names)") } else { String::new() };
+        let frame = match &s.last_mark {
+            Some(mk) if !all && shown.iter().any(|n| n.mark.as_deref() == Some(mk)) => format!(" [frame {mk}]"),
+            _ => String::new(),
+        };
+        o += &format!("names{frame}: {}{more}\n", ns.join(" "));
     }
     let mut cells = Vec::new();
     for (i, v) in s.tape.cells.iter().enumerate() {
@@ -227,6 +270,14 @@ pub fn render(s: &Snapshot, file: &str) -> String {
     o += &format!("tape: {}\n", cells.join(" "));
     if let Some([a, b]) = s.tape.nonzero_extent {
         o += &format!("non-zero cells span @{a}..@{b}\n");
+    }
+    if s.input_len > 0 || s.input_consumed > 0 {
+        let last = match s.last_read {
+            -1 if s.input_consumed > 0 => ", last read hit the end".to_string(),
+            -1 => String::new(),
+            b => format!(", last byte read \"{}\"", escape_bytes(&[b as u8])),
+        };
+        o += &format!("input: {} of {} bytes read{last}\n", s.input_consumed, s.input_len);
     }
     o += &format!(
         "output: {} bytes{}: \"{}\"\n",

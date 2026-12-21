@@ -4,7 +4,7 @@ use crate::fast::{compile, Exec, Halt};
 use crate::machine::{Config, Machine, Overflow};
 use crate::source::Program;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize, Default, Clone)]
@@ -56,6 +56,14 @@ pub struct TestFile {
     pub cases: Vec<Case>,
 }
 
+/// A line in a program: a 1-based line number, or text that appears on exactly one line.
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+pub enum Locator {
+    Line(usize),
+    Text(String),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case {
@@ -63,6 +71,14 @@ pub struct Case {
     pub program: Option<String>,
     /// Inline BF code instead of a program file (handy for testing a fragment).
     pub code: Option<String>,
+    /// Run only part of the program: from this line ...
+    pub from: Option<Locator>,
+    /// ... up to (not including) this line. Without it, the region runs to the end of the file.
+    pub until: Option<Locator>,
+    /// Marks to set before the run, as if `{mark NAME}` had run with the pointer there.
+    pub marks: Option<BTreeMap<String, i64>>,
+    /// Initial cells by address (`"5"`, `"F+3"`, a layout name), on top of `tape`.
+    pub tape_at: Option<BTreeMap<String, u32>>,
     #[serde(default)]
     pub input: String,
     /// Raw input bytes (used instead of `input`, for bytes TOML strings cannot express).
@@ -82,6 +98,8 @@ pub struct Case {
     #[serde(default)]
     pub rest_zero: bool,
     pub expect_ptr: Option<i64>,
+    /// Expected cells by address, like `tape_at`. Other cells are not checked.
+    pub expect_at: Option<BTreeMap<String, u32>>,
     /// Expected fault kind, e.g. "negative_pointer" or "assert_failed".
     pub expect_error: Option<String>,
     pub config: Option<CfgSpec>,
@@ -175,15 +193,35 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
             results.push(err(&name, "case has neither `code` nor `program`".into()));
             continue;
         };
-        let p = Program::parse(&pname, &src);
-        if p.has_errors() {
-            let d = p.diags.iter().find(|d| d.severity == crate::source::Severity::Error).unwrap();
+        let full = Program::parse(&pname, &src);
+        if let Some(d) = full.diags.iter().find(|d| d.severity == crate::source::Severity::Error) {
             results.push(err(&name, format!("{}:{}:{}: {}", pname, d.line, d.col, d.message)));
             continue;
         }
+        let p = if case.from.is_some() || case.until.is_some() {
+            if case.code.is_some() {
+                results.push(err(&name, "`from`/`until` pick a part of `program`; they cannot be used with `code`".into()));
+                continue;
+            }
+            let part = match region(&src, case.from.as_ref(), case.until.as_ref()) {
+                Ok(s) => s,
+                Err(e) => {
+                    results.push(err(&name, format!("{pname}: {e}")));
+                    continue;
+                }
+            };
+            let p = Program::parse(&pname, &part);
+            if let Some(d) = p.diags.iter().find(|d| d.severity == crate::source::Severity::Error) {
+                results.push(err(&name, format!("{}:{}:{}: {} (in the region picked by from/until)", pname, d.line, d.col, d.message)));
+                continue;
+            }
+            p
+        } else {
+            Program::parse(&pname, &src)
+        };
         let mut cfg = Config::default();
         let mut setup = || -> Result<(), String> {
-            for (k, v, _) in &p.pragmas {
+            for (k, v, _) in &full.pragmas {
                 cfg.set(k, v)?;
             }
             if let Some(c) = &tf.config {
@@ -222,16 +260,33 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
             (None, None, Some(s)) => Some(s.as_bytes().to_vec()),
             _ => None,
         };
-        if expected_out.is_none() && case.expect_tape.is_none() && case.expect_ptr.is_none() && case.expect_error.is_none() {
-            results.push(err(&name, "the case checks nothing: add output, output_bytes, output_file, expect_tape, expect_ptr or expect_error".into()));
+        if expected_out.is_none()
+            && case.expect_tape.is_none()
+            && case.expect_at.is_none()
+            && case.expect_ptr.is_none()
+            && case.expect_error.is_none()
+        {
+            results.push(err(&name, "the case checks nothing: add output, output_bytes, output_file, expect_tape, expect_at, expect_ptr or expect_error".into()));
             continue;
         }
         let started = std::time::Instant::now();
         let mut m = Machine::new(cfg, input);
-        m.names = p.names();
+        m.names = full.names();
+        if let Some(ms) = &case.marks {
+            for (k, v) in ms {
+                m.marks.insert(k.clone(), *v);
+                m.last_mark = Some(k.clone());
+            }
+        }
         if let Err(e) = m.set_initial(case.tape.as_deref().unwrap_or(&[]), case.ptr.unwrap_or(0)) {
             results.push(err(&name, e));
             continue;
+        }
+        if let Some(cells) = &case.tape_at {
+            if let Err(e) = set_cells(&mut m, cells) {
+                results.push(err(&name, format!("tape_at: {e}")));
+                continue;
+            }
         }
         let ir = compile(&p, m.cfg.overflow == Overflow::Wrap, m.cfg.negative, &HashSet::new());
         let mut ex = Exec::new(ir, m.cfg.timeout, false);
@@ -283,6 +338,28 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
                 });
             }
         }
+        if let Some(exp) = &case.expect_at {
+            let mut bad = Vec::new();
+            for (k, want) in exp {
+                match cell_addr(&m, k) {
+                    Ok(i) => {
+                        let got = m.at(i);
+                        if got != *want {
+                            bad.push((format!("{k}(@{i})={want}"), format!("{k}(@{i})={got}")));
+                        }
+                    }
+                    Err(e) => bad.push((format!("{k}={want}"), e)),
+                }
+            }
+            if !bad.is_empty() {
+                failures.push(Failure {
+                    what: "tape".into(),
+                    expected: bad.iter().map(|b| b.0.clone()).collect::<Vec<_>>().join(" "),
+                    actual: bad.iter().map(|b| b.1.clone()).collect::<Vec<_>>().join(" "),
+                    detail: None,
+                });
+            }
+        }
         if let Some(exp) = case.expect_ptr {
             if m.ptr() != exp {
                 failures.push(Failure { what: "ptr".into(), expected: exp.to_string(), actual: m.ptr().to_string(), detail: None });
@@ -292,4 +369,76 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
         results.push(CaseResult { file: fname.clone(), name, ok: failures.is_empty(), steps: m.steps, ms, failures });
     }
     results
+}
+
+/// The part of `src` between `from` (included) and `until` (not included). Earlier lines are
+/// blanked rather than dropped, so line numbers in messages stay those of the file.
+fn region(src: &str, from: Option<&Locator>, until: Option<&Locator>) -> Result<String, String> {
+    let lines: Vec<&str> = src.split('\n').collect();
+    let find = |l: &Locator, after: usize, key: &str| -> Result<usize, String> {
+        match l {
+            Locator::Line(n) => {
+                if *n == 0 || *n > lines.len() {
+                    Err(format!("{key} = {n} is not a line of the file (it has {} lines)", lines.len()))
+                } else {
+                    Ok(n - 1)
+                }
+            }
+            Locator::Text(t) => {
+                let hits: Vec<usize> = (after..lines.len()).filter(|&i| lines[i].contains(t.as_str())).collect();
+                match hits.as_slice() {
+                    [] => Err(format!("no line{} contains {key} text {t:?}", if after > 0 { " after `from`" } else { "" })),
+                    [i] => Ok(*i),
+                    [i, ..] if key == "until" => Ok(*i),
+                    many => Err(format!(
+                        "{key} text {t:?} is on {} lines ({}); use longer text or a line number",
+                        many.len(),
+                        many.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ")
+                    )),
+                }
+            }
+        }
+    };
+    let start = match from {
+        Some(l) => find(l, 0, "from")?,
+        None => 0,
+    };
+    let end = match until {
+        Some(l) => find(l, start + 1, "until")?,
+        None => lines.len(),
+    };
+    if end <= start {
+        return Err(format!("`until` (line {}) is not after `from` (line {})", end + 1, start + 1));
+    }
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate().take(end) {
+        if i >= start {
+            out.push_str(l);
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Address of a `tape_at` / `expect_at` key: `5`, `-1`, `F+3`, `@F+3`, or a layout name.
+fn cell_addr(m: &Machine, key: &str) -> Result<i64, String> {
+    let k = key.trim();
+    let k = k.strip_prefix('@').unwrap_or(k);
+    let a = if let Ok(n) = k.parse::<i64>() {
+        crate::source::Addr { base: crate::source::Base::Abs, off: n }
+    } else {
+        crate::source::parse_addr(k)?
+    };
+    m.resolve(&a)
+}
+
+fn set_cells(m: &mut Machine, cells: &BTreeMap<String, u32>) -> Result<(), String> {
+    for (k, v) in cells {
+        let i = cell_addr(m, k)?;
+        if *v > m.max {
+            return Err(format!("{k}={v} does not fit in {} bits", m.cfg.cells));
+        }
+        m.poke(i, *v).map_err(|e| format!("{k}: {e}"))?;
+    }
+    Ok(())
 }

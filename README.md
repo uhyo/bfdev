@@ -28,16 +28,20 @@ run in one go).
 ## Source format
 
 A `.bf` file is ordinary BF plus three extensions. `bfdev strip` removes them and
-gives back portable BF.
+gives back portable BF (it notes on stderr when `{config}` settings are dropped).
 
 | Syntax | Meaning |
 | --- | --- |
 | `// text` | Line comment. Anything after `//` is ignored, so `.` `,` `-` in prose are safe there. |
 | `#` | Breakpoint marker. `debug` stops here; `run --dump-markers` prints the state here. |
 | `{p=3 c=0}` | Assertion, checked at run time (and statically for `p=`). |
-| `{mark F}` | Remember the current pointer position as `F` (for frames that move). |
-| `{layout F: sum=0 carry=+1}` | Names for cells, shown in state dumps and usable in assertions. |
+| `{mark F}` | Remember the current pointer position as `F` (for frames that move). `{mark F=p-15}` records a computed position instead. |
+| `{layout F: sum=0 carry=+1}` | Names for cells relative to mark `F`, shown in state dumps and usable in assertions. `{layout n=1 ch=2}` names fixed cells. |
 | `{config cells=16 eof=keep}` | The program's own semantics. Command-line flags override it. |
+
+`{config}` keys: `cells` (8, 16 or 32 bits), `overflow` (`wrap` or `error`), `eof`
+(`zero`, `keep` or `max`), `negative` (`error` or `allow`), `tape_limit`, `max_steps`,
+`timeout` (seconds), `max_output` (bytes). `check` reports unknown keys and bad values.
 
 Every other character is a comment, as in plain BF. `check` warns when a `.` `,` or `-`
 looks like punctuation inside prose (`Hello, world.` runs `,` and `.`), and when a
@@ -58,13 +62,17 @@ side is an integer expression:
 | `name` | the value of a cell named in `{layout}` (or `@name`) |
 | `F` | the position recorded by `{mark F}` (when `F` is not a layout name) |
 | `steps`, `out` | steps so far, output bytes so far |
+| `read` | input bytes read so far |
+| `last` | the byte the last `,` read (-1 at the end of the input) |
 | `12`, `0x1f`, `'A'`, `'\n'` | constants |
 
 Combine terms with `+ - * / %` and parentheses (`/` and `%` round toward minus
 infinity, so `p%9` is never negative). `@F+3` is the cell at F+3; write `(@F)+3` to add
 3 to the cell at F.
 
-Operators are `=` (or `==`), `!=`, `<`, `<=`, `>`, `>=`. As a special left side,
+Operators are `=` (or `==`), `!=`, `<`, `<=`, `>`, `>=`. Inside parentheses a
+comparison is a value, 1 if true and 0 if false, so `{(flag=0) <= (@-14=1)}` says "if
+flag is 0 then @-14 is 1". As a special left side,
 `@A:B` checks every cell from A to B, each written as above (`@5:9`, `@+1:+8`,
 `@F+1:F+8`).
 
@@ -78,7 +86,11 @@ Examples:
 {p%9=0}                     // on a 9-cell record boundary
 {op + cl <= 1}              // at most one of two flags is set
 {@1 = @4*10 + @3}           // n = 10*(n/10) + n%10 after a divmod
+{last='\n' (c=0)+(c=1)=1}    // just read a newline; the cell is a 0/1 flag
 ```
+
+`p`, `c`, `read`, `last`, `steps` and `out` are reserved and cannot be layout or mark
+names. `check` reports a name that is neither a layout name nor set by any `{mark}`.
 
 When an assertion fails, the message shows both sides and the cells it read, e.g.
 `left side is 42; right side is 46; @1=42 @4=4 @3=6`.
@@ -112,8 +124,17 @@ mean nothing there, so name the frame instead:
   start even when it contains data-dependent loops (like the classic divmod).
 - `check --loops` lists every loop with its entry position and how far one iteration
   moves the pointer, so an unintended moving loop stands out.
-- Dumps from `run`, `debug` and failed tests show the marks and every `{layout}` name
-  with its cell and value, e.g. `names: top(@11)=5 tmp(@14)=0`.
+- `check` warns about a loop whose body changes cells, moves both right and left, and
+  still ends a fixed distance from where it started: that is usually a miscounted `<`
+  or `>`. When the walk is intended, put an assertion such as `{mark W}` or `{p=...}`
+  inside the loop.
+- A mark set inside a loop or an if-style body is only known after it when every path
+  sets it to the same place; otherwise `{p=F+2}` after it is checked at run time only
+  (`check` says so as an info).
+- Dumps from `run`, `debug` and failed tests show the marks and the `{layout}` names
+  with their cells and values, e.g. `names [frame F]: top(@11)=5 tmp(@14)=0`. Text dumps
+  list fixed names and the names of the mark set most recently; `--all-names` lists the
+  names of every mark, and `--json` always does.
 
 `examples/brackets/brackets.bf` (a bracket-matching checker with a stack) is a complete
 program written this way. [examples/](examples/README.md) has more, from a decimal printer
@@ -158,7 +179,7 @@ Shared options for `run`, `debug`, `trace` and `profile`:
 | 2 | bad command line |
 | 3 | limit reached: steps, timeout or output |
 | 4 | a test failed |
-| 5 | the program does not parse (unmatched bracket, bad annotation) |
+| 5 | the program does not parse (unmatched bracket, bad annotation), or `check` found errors |
 
 ### Debugging without a session
 
@@ -178,6 +199,11 @@ bfdev debug prog.bf --break "PLUS case"             # lines whose // comment con
 Each dump says why it stopped, the next command with its source line, the loops it is
 inside (labelled with nearby `//` comments), the pointer, a window of the tape, the
 output so far and how much input was read. With `--json` it is one object per stop.
+
+A breakpoint on a `[` stops each time the loop is entered, not on every iteration
+(put it on the first command inside the loop for that). When the program ends before
+any stop, the dump says so: `never reached --break 12:5`, `--when @7>200 never became
+true`, or that there were fewer stops than `--hit`.
 
 Breakpoints and markers use the fast interpreter. `--until-step` and `--when` step one
 command at a time (about 140M steps/s) so that they stop at exactly the right step.
@@ -215,6 +241,17 @@ tape = [123, 0, 10]
 expect_tape = [0, 123, 7, 3, 12, 0]
 expect_ptr = 0
 
+# Test one part of a program, with the program's {layout} and {config}
+[[case]]
+name = "norm: a = 128 with cy = 5"
+program = "factorial.bf"
+from = "at a: normalize once more"   # the first line of the part (text or a line number)
+until = "// d = a"                    # the line after it; without it, to the end of the file
+marks = { F = 1 }                     # as if {mark F} had run at @1
+ptr = 2
+tape_at = { cy = 5, a = 128 }         # cells by name or address
+expect_at = { cy = 17, a = 8 }
+
 [[case]]
 name = "fails its own assertion"
 program = "sum-buggy.bf"
@@ -230,8 +267,12 @@ Keys of a case:
 | `program` / `code` | a file (relative to the test file) or inline code |
 | `input` / `input_bytes` / `input_file` | the program's input |
 | `output` / `output_bytes` / `output_file` | the expected output |
+| `from`, `until` | run only part of `program`: from the line containing the `from` text (or that line number) up to, not including, the `until` line; the text must be on one line only |
+| `marks` | marks to set before the run, e.g. `{ F = 3 }` |
 | `tape`, `ptr` | start from these cells and this pointer position |
+| `tape_at` | more starting cells by address: `"5"`, `"F+3"`, or a layout name |
 | `expect_tape` | cells from @0 on; only these are compared unless `rest_zero = true` |
+| `expect_at` | expected cells by address, like `tape_at`; other cells are not checked |
 | `expect_ptr` | the pointer at the end |
 | `expect_error` | a runtime error kind, e.g. `assert_failed`, `negative_pointer` |
 | `config` | semantics for this case |
@@ -276,8 +317,9 @@ The counter is 5, not 6: line 5 has one `+` too few.
   run lengths (`29- 2>`) when counting long runs by eye.
 - In code that moves, `{mark F}` at the top of the loop and `{p=F+N}` plus
   `{@F+1:F+8=0}`-style checks of the frame catch off-by-one moves where they happen.
-- Build routines as fragments and test each one with `code`, `tape` and `expect_tape`
-  before pasting it into the program.
+- Test routines on their own: write a case with `from`/`until` that runs just that
+  part of the program on a prepared tape (`marks`, `tape_at`, `expect_at`), so the test
+  keeps up with the program. `code` with inline BF works for a routine not written yet.
 - Put comments after `//`. Bare prose is legal BF comment text, but punctuation in it
   runs as commands.
 - When something hangs, `run` stops at the timeout and shows which loop it was in;

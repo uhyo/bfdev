@@ -83,7 +83,7 @@
                 -                        // must be close
                 >[-                      // ===== CLOSE: retreat to matching open
                   >+                     // d=1
-                  [                      // at d
+                  [{mark Skip}                      // at d
                     <                    // f
                     <<[->>>>>+<<<<<]>>>[-<+>]<<      // RETD: retreat one; ends at new f
                     <                    // x
@@ -110,7 +110,7 @@
                 >+>[-<->]<<              // d = 1 minus r
                 >>>>[-<<<<<+>>>>>]<<<[->+<]   // ADVD: ends at new f
                 >                        // d
-                [                        // skip forward while d
+                [{mark Fwd}                        // skip forward while d
                   <<                     // x
                   >>>>>[-<<<<<+>+>>>>]<<<<[->>>>+<<<<]<    // FETCH
                   >+<

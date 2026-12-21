@@ -169,6 +169,10 @@ pub struct Machine {
     pub steps: u64,
     /// Positions recorded by `{mark NAME}`.
     pub marks: HashMap<String, i64>,
+    /// The mark set most recently.
+    pub last_mark: Option<String>,
+    /// The last byte `,` read (-1 before any read and after reading past the end).
+    pub last_in: i64,
     /// `{layout}` names.
     pub names: HashMap<String, Addr>,
 }
@@ -187,6 +191,8 @@ impl Machine {
             inpos: 0,
             steps: 0,
             marks: HashMap::new(),
+            last_mark: None,
+            last_in: -1,
             names: HashMap::new(),
         }
     }
@@ -205,6 +211,15 @@ impl Machine {
         let rel = ptr + self.org as i64 - self.idx as i64;
         self.ensure(rel, rel).map_err(|f| f.message())?;
         self.idx = (ptr + self.org as i64) as usize;
+        Ok(())
+    }
+
+    /// Set the cell at a logical index, growing the tape if needed.
+    pub fn poke(&mut self, logical: i64, v: u32) -> Result<(), String> {
+        let rel = logical + self.org as i64 - self.idx as i64;
+        self.ensure(rel, rel).map_err(|f| f.message())?;
+        let j = (logical + self.org as i64) as usize;
+        self.tape[j] = v;
         Ok(())
     }
 
@@ -336,8 +351,10 @@ impl Machine {
         if self.inpos < self.input.len() {
             let b = self.input[self.inpos] as u32 & self.max;
             self.inpos += 1;
+            self.last_in = b as i64;
             self.set(b);
         } else {
+            self.last_in = -1;
             match self.cfg.eof {
                 Eof::Zero => self.set(0),
                 Eof::Keep => {}
@@ -400,6 +417,8 @@ impl Machine {
             Expr::Cell => self.cell() as i64,
             Expr::Steps => self.steps as i64,
             Expr::Out => self.out.len() as i64,
+            Expr::Read => self.inpos as i64,
+            Expr::Last => self.last_in,
             Expr::At(a) => self.at(self.resolve(a)?) as i64,
             Expr::Name(n) => {
                 if let Some(a) = self.names.get(n) {
@@ -412,6 +431,7 @@ impl Machine {
             }
             Expr::Neg(x) => self.value(x)?.checked_neg().ok_or("arithmetic overflow")?,
             Expr::Bin(op, a, b) => op.apply(self.value(a)?, self.value(b)?)?,
+            Expr::Cmp(op, a, b) => op.apply(self.value(a)?, self.value(b)?) as i64,
         })
     }
 
@@ -455,7 +475,7 @@ impl Machine {
             }
             Lhs::Expr(e) => {
                 let mut parts = Vec::new();
-                if !matches!(e, Expr::Int(_) | Expr::Ptr | Expr::Cell | Expr::Steps | Expr::Out) {
+                if !matches!(e, Expr::Int(_) | Expr::Ptr | Expr::Cell | Expr::Steps | Expr::Out | Expr::Read | Expr::Last) {
                     parts.push(format!("left side is {v}"));
                 }
                 if c.rhs.constant().is_none() {
@@ -490,10 +510,11 @@ impl Machine {
                 }
             }
             Expr::Neg(x) => self.cells_in(x, out),
-            Expr::Bin(_, a, b) => {
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
                 self.cells_in(a, out);
                 self.cells_in(b, out);
             }
+            Expr::Last => out.push(format!("last={}", self.last_in)),
             _ => {}
         }
     }
@@ -518,9 +539,18 @@ impl Machine {
                 }
             }
         }
-        let p = self.ptr();
-        for n in &a.marks {
-            self.marks.insert(n.clone(), p);
+        for (n, e) in &a.marks {
+            let v = match e {
+                None => self.ptr(),
+                Some(e) => self.value(e).map_err(|err| Fault::AssertFailed {
+                    annotation: a.text.clone(),
+                    failed: format!("mark {n}"),
+                    actual: None,
+                    note: Some(err),
+                })?,
+            };
+            self.marks.insert(n.clone(), v);
+            self.last_mark = Some(n.clone());
         }
         Ok(())
     }
