@@ -1,0 +1,86 @@
+program = "brackets.bf"
+
+[[case]]
+name = "empty line"
+input = "\n"
+output = "YES\n"
+
+[[case]]
+name = "empty input (EOF)"
+input = ""
+output = "YES\n"
+
+[[case]]
+name = "simple pair"
+input = "()\n"
+output = "YES\n"
+
+[[case]]
+name = "nested all kinds"
+input = "([{<>}])\n"
+output = "YES\n"
+
+[[case]]
+name = "sequence and nesting"
+input = "()[]{}<>(<>[{}])\n"
+output = "YES\n"
+
+[[case]]
+name = "interleaved wrong"
+input = "([)]\n"
+output = "NO\n"
+
+[[case]]
+name = "unclosed"
+input = "(([]\n"
+output = "NO\n"
+
+[[case]]
+name = "extra closer"
+input = "()]\n"
+output = "NO\n"
+
+[[case]]
+name = "closer first"
+input = ">\n"
+output = "NO\n"
+
+[[case]]
+name = "wrong kind angle vs curly"
+input = "<}\n"
+output = "NO\n"
+
+[[case]]
+name = "EOF without newline, balanced"
+input = "{[]}"
+output = "YES\n"
+
+[[case]]
+name = "EOF without newline, unclosed"
+input = "{[]"
+output = "NO\n"
+
+[[case]]
+name = "closer after empty stack mid-line"
+input = "()))((\n"
+output = "NO\n"
+
+[[case]]
+name = "200 chars balanced, depth 100"
+input_file = "long200.txt"
+output = "YES\n"
+
+[[case]]
+name = "200 chars, last two unclosed"
+input_file = "long200bad.txt"
+output = "NO\n"
+
+[[case]]
+name = "200 opens of one kind"
+input = "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((\n"
+output = "NO\n"
+
+[[case]]
+name = "invalid char"
+input = "(a)\n"
+output = "NO\n"
