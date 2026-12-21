@@ -45,9 +45,7 @@ pub fn step(p: &Program, m: &mut Machine, pc: &mut usize) -> Result<Ev, Fault> {
             Ok(Ev::Meta)
         }
         OpKind::Assert(a) => {
-            if m.cfg.asserts {
-                m.check_assert(&p.annots[a as usize])?;
-            }
+            m.apply_annotation(&p.annots[a as usize])?;
             *pc += 1;
             Ok(Ev::Meta)
         }

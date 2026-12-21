@@ -1,6 +1,7 @@
 //! Machine state and semantics shared by the fast and the step interpreter.
 
-use crate::source::{Annotation, Cond, Lhs};
+use crate::source::{Addr, Annotation, Base, Cond, Lhs, Rhs};
+use std::collections::HashMap;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -111,7 +112,14 @@ pub enum Fault {
     StepLimit { limit: u64 },
     Timeout { seconds: f64 },
     OutputLimit { limit: usize },
-    AssertFailed { annotation: String, failed: String, actual: i64 },
+    AssertFailed {
+        annotation: String,
+        failed: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actual: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 impl Fault {
@@ -139,9 +147,11 @@ impl Fault {
             Fault::StepLimit { limit } => format!("step limit {limit} reached"),
             Fault::Timeout { seconds } => format!("timeout after {seconds}s (likely an infinite loop; see the location below)"),
             Fault::OutputLimit { limit } => format!("output exceeded {limit} bytes"),
-            Fault::AssertFailed { annotation, failed, actual } => {
-                format!("assertion {{{annotation}}} failed: `{failed}` but actual value is {actual}")
-            }
+            Fault::AssertFailed { annotation, failed, actual, note } => match (actual, note) {
+                (_, Some(n)) => format!("assertion {{{annotation}}} failed: `{failed}`: {n}"),
+                (Some(a), None) => format!("assertion {{{annotation}}} failed: `{failed}` but actual value is {a}"),
+                (None, None) => format!("assertion {{{annotation}}} failed: `{failed}`"),
+            },
         }
     }
 }
@@ -157,6 +167,10 @@ pub struct Machine {
     pub input: Vec<u8>,
     pub inpos: usize,
     pub steps: u64,
+    /// Positions recorded by `{mark NAME}`.
+    pub marks: HashMap<String, i64>,
+    /// `{layout}` names.
+    pub names: HashMap<String, Addr>,
 }
 
 impl Machine {
@@ -172,6 +186,8 @@ impl Machine {
             input,
             inpos: 0,
             steps: 0,
+            marks: HashMap::new(),
+            names: HashMap::new(),
         }
     }
 
@@ -352,32 +368,110 @@ impl Machine {
         Some((lo as i64 - self.org as i64, hi as i64 - self.org as i64))
     }
 
-    pub fn eval(&self, c: &Cond) -> (bool, i64) {
-        let v = match c.lhs {
+    /// Logical cell index of an address.
+    pub fn resolve(&self, a: &Addr) -> Result<i64, String> {
+        self.resolve_depth(a, 0)
+    }
+
+    fn resolve_depth(&self, a: &Addr, depth: u32) -> Result<i64, String> {
+        match &a.base {
+            Base::Abs => Ok(a.off),
+            Base::Ptr => Ok(self.ptr() + a.off),
+            Base::Name(n) => {
+                if let Some(v) = self.marks.get(n) {
+                    return Ok(v + a.off);
+                }
+                if let Some(t) = self.names.get(n) {
+                    if depth > 8 {
+                        return Err(format!("layout name `{n}` refers to itself"));
+                    }
+                    return self.resolve_depth(t, depth + 1).map(|v| v + a.off);
+                }
+                Err(format!("`{n}` is not known yet (no {{mark {n}}} has run and it is not a {{layout}} name)"))
+            }
+        }
+    }
+
+    fn rhs(&self, r: &Rhs) -> Result<i64, String> {
+        match r {
+            Rhs::Int(v) => Ok(*v),
+            Rhs::Mark(n, off) => self.resolve(&Addr { base: Base::Name(n.clone()), off: *off }),
+        }
+    }
+
+    /// Evaluate a condition: Ok((holds, actual value)) or Err(why it cannot be evaluated).
+    pub fn eval(&self, c: &Cond) -> Result<(bool, i64), String> {
+        let want = self.rhs(&c.rhs)?;
+        let v = match &c.lhs {
             Lhs::Range(a, b) => {
+                let (a, b) = (self.resolve(a)?, self.resolve(b)?);
+                if b - a > 1_000_000 {
+                    return Err("range is too large".into());
+                }
                 for i in a..=b {
                     let v = self.at(i) as i64;
-                    if !c.op.apply(v, c.value) {
-                        return (false, v);
+                    if !c.op.apply(v, want) {
+                        return Ok((false, v));
                     }
                 }
-                return (true, c.value);
+                return Ok((true, want));
             }
             Lhs::Ptr => self.ptr(),
+            Lhs::PtrMod(m) => self.ptr().rem_euclid(*m),
             Lhs::Cell => self.cell() as i64,
-            Lhs::At(i) => self.at(i) as i64,
+            Lhs::At(a) => self.at(self.resolve(a)?) as i64,
             Lhs::Steps => self.steps as i64,
             Lhs::OutLen => self.out.len() as i64,
         };
-        (c.op.apply(v, c.value), v)
+        Ok((c.op.apply(v, want), v))
     }
 
-    pub fn check_assert(&self, a: &Annotation) -> Result<(), Fault> {
-        for c in &a.conds {
-            let (ok, v) = self.eval(c);
-            if !ok {
-                return Err(Fault::AssertFailed { annotation: a.text.clone(), failed: c.text.clone(), actual: v });
+    /// A clearer description of a failed condition, where the bare value is not enough.
+    fn explain(&self, c: &Cond, v: i64) -> Option<String> {
+        match (&c.lhs, &c.rhs) {
+            (Lhs::Range(a, b), _) => {
+                let (a, b) = (self.resolve(a).ok()?, self.resolve(b).ok()?);
+                let want = self.rhs(&c.rhs).ok()?;
+                let i = (a..=b).find(|&i| !c.op.apply(self.at(i) as i64, want))?;
+                Some(format!("cell @{i} is {v} (range @{a}..@{b})"))
             }
+            (Lhs::Ptr, Rhs::Mark(n, _)) => {
+                let m = *self.marks.get(n)?;
+                let d = v - m;
+                let rel = if d == 0 { n.clone() } else { format!("{n}{d:+}") };
+                Some(format!("the pointer is at {rel} ({v}; {n}={m})"))
+            }
+            (Lhs::At(a), _) => {
+                let i = self.resolve(a).ok()?;
+                Some(format!("cell @{i} is {v}"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Check an annotation's conditions (if assertions are on), then record its marks.
+    pub fn apply_annotation(&mut self, a: &Annotation) -> Result<(), Fault> {
+        if self.cfg.asserts {
+            for c in &a.conds {
+                match self.eval(c) {
+                    Ok((true, _)) => {}
+                    Ok((false, v)) => {
+                        return Err(Fault::AssertFailed {
+                            annotation: a.text.clone(),
+                            failed: c.text.clone(),
+                            actual: Some(v),
+                            note: self.explain(c, v),
+                        });
+                    }
+                    Err(e) => {
+                        return Err(Fault::AssertFailed { annotation: a.text.clone(), failed: c.text.clone(), actual: None, note: Some(e) });
+                    }
+                }
+            }
+        }
+        let p = self.ptr();
+        for n in &a.marks {
+            self.marks.insert(n.clone(), p);
         }
         Ok(())
     }

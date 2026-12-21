@@ -101,9 +101,25 @@ struct View {
 #[derive(Subcommand)]
 enum Command {
     /// Static checks: brackets, annotations, lints, static pointer tracking.
-    Check { file: PathBuf },
+    Check {
+        file: PathBuf,
+        /// Hide diagnostics with this code, e.g. cancelling-ops (repeatable).
+        #[arg(long)]
+        allow: Vec<String>,
+        /// Also list every loop with its entry position and net pointer movement.
+        #[arg(long)]
+        loops: bool,
+    },
     /// Print the source with the statically known pointer position of each line.
-    Annotate { file: PathBuf },
+    ///
+    /// Positions are numbers, `F+3` (relative to a `{mark F}`), `L12+3` (relative to
+    /// where the loop on line 12 started this iteration) or `?`.
+    Annotate {
+        file: PathBuf,
+        /// Also show each line's commands run-length encoded, e.g. `29- 2>`.
+        #[arg(long)]
+        rle: bool,
+    },
     /// Run a program. Program output goes to stdout; problems are reported on stderr.
     Run {
         file: PathBuf,
@@ -126,7 +142,7 @@ enum Command {
         io: Io,
         #[command(flatten)]
         view: View,
-        /// Breakpoint at LINE or LINE:COL (repeatable). Stops before that command runs.
+        /// Breakpoint at LINE, LINE:COL, or the lines whose `//` comment contains the given text (repeatable). Stops before that command runs.
         #[arg(long = "break", short = 'b')]
         breaks: Vec<String>,
         /// Report from the Nth stop on (counting breakpoints, markers and conditions).
@@ -146,6 +162,9 @@ enum Command {
         no_markers: bool,
     },
     /// Print an execution trace, one line per command (JSON Lines with --json).
+    ///
+    /// Each line shows the step number, the position, the command, and the pointer
+    /// and current cell *after* the command ran.
     Trace {
         file: PathBuf,
         #[command(flatten)]
@@ -312,6 +331,7 @@ fn setup(p: &Program, sem: &Sem, io: &Io, json: bool) -> Machine {
         Vec::new()
     };
     let mut m = Machine::new(cfg, input);
+    m.names = p.names();
     let cells: Vec<u32> = match &io.tape {
         Some(t) if !t.trim().is_empty() => t
             .split(',')
@@ -339,23 +359,40 @@ fn wrap(m: &Machine) -> bool {
     m.cfg.overflow == Overflow::Wrap
 }
 
-fn cmd_check(file: &PathBuf, json: bool) -> i32 {
+fn cmd_check(file: &PathBuf, allow: &[String], show_loops: bool, json: bool) -> i32 {
     let p = load(file, json);
-    let a = check::analyze(&p, 0);
+    let a = check::analyze(&p, 0, allow);
     let errors = a.diags.iter().filter(|d| d.severity == Severity::Error).count();
     let warnings = a.diags.iter().filter(|d| d.severity == Severity::Warning).count();
     if json {
         println!(
             "{}",
-            serde_json::to_string(&json!({
-                "file": p.name, "ok": errors == 0, "errors": errors, "warnings": warnings,
-                "diagnostics": a.diags, "stats": a.stats,
-            }))
+            serde_json::to_string(&{
+                let mut v = json!({
+                    "file": p.name, "ok": errors == 0, "errors": errors, "warnings": warnings,
+                    "diagnostics": a.diags, "stats": a.stats,
+                });
+                if show_loops {
+                    v["loops"] = serde_json::to_value(&a.loops).unwrap();
+                }
+                v
+            })
             .unwrap()
         );
     } else {
         for d in &a.diags {
             print_diag_text(&p, d);
+        }
+        if show_loops {
+            for l in &a.loops {
+                let net = match l.net {
+                    Some(0) => "balanced".to_string(),
+                    Some(n) => format!("moves {n:+} per iteration"),
+                    None => "net movement unknown".to_string(),
+                };
+                let lab = if l.label.is_empty() { String::new() } else { format!("  // {}", l.label) };
+                println!("loop {}:{} entry p={}: {net}{lab}", l.line, l.col, l.entry.as_deref().unwrap_or("?"));
+            }
         }
         println!(
             "{}: {} error(s), {} warning(s); {} commands, {} loops (max depth {}), {} assertions",
@@ -365,12 +402,26 @@ fn cmd_check(file: &PathBuf, json: bool) -> i32 {
     if errors > 0 { EXIT_INVALID } else { EXIT_OK }
 }
 
-fn cmd_annotate(file: &PathBuf, json: bool) -> i32 {
+fn rle(p: &Program, line: u32) -> String {
+    let mut parts: Vec<(char, usize)> = Vec::new();
+    for op in p.ops.iter().filter(|o| o.pos.line == line) {
+        if let OpKind::Cmd(c) = op.kind {
+            match parts.last_mut() {
+                Some((ch, n)) if *ch == c.ch() => *n += 1,
+                _ => parts.push((c.ch(), 1)),
+            }
+        }
+    }
+    parts.iter().map(|(c, n)| if *n == 1 { c.to_string() } else { format!("{n}{c}") }).collect::<Vec<_>>().join(" ")
+}
+
+fn cmd_annotate(file: &PathBuf, show_rle: bool, json: bool) -> i32 {
     let p = load(file, json);
     require_valid(&p, json);
-    let a = check::analyze(&p, 0);
+    let a = check::analyze(&p, 0, &[]);
     let by_line: HashMap<u32, &check::LinePtr> = a.lines.iter().map(|l| (l.line, l)).collect();
-    let f = |v: Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "?".into());
+    let f = |v: &Option<String>| v.clone().unwrap_or_else(|| "?".into());
+    let width = a.lines.iter().flat_map(|l| [f(&l.start), f(&l.end)]).map(|s| s.len()).max().unwrap_or(1);
     if json {
         let rows: Vec<Value> = p
             .lines
@@ -378,16 +429,27 @@ fn cmd_annotate(file: &PathBuf, json: bool) -> i32 {
             .enumerate()
             .map(|(i, text)| {
                 let l = by_line.get(&(i as u32 + 1));
-                json!({"line": i + 1, "start": l.and_then(|x| x.start), "end": l.and_then(|x| x.end), "text": text})
+                let mut v = json!({"line": i + 1, "start": l.and_then(|x| x.start.clone()), "end": l.and_then(|x| x.end.clone()), "text": text});
+                if show_rle {
+                    v["rle"] = Value::from(rle(&p, i as u32 + 1));
+                }
+                v
             })
             .collect();
         println!("{}", serde_json::to_string(&json!({"file": p.name, "lines": rows})).unwrap());
     } else {
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        let w = 2 * width + 4;
         for (i, text) in p.lines.iter().enumerate() {
-            match by_line.get(&(i as u32 + 1)) {
-                Some(l) if l.start == l.end => println!("{:>5} p={:<9}| {text}", i + 1, f(l.start)),
-                Some(l) => println!("{:>5} p={:<9}| {text}", i + 1, format!("{}..{}", f(l.start), f(l.end))),
-                None => println!("{:>5} {:<11}| {text}", i + 1, ""),
+            let line = i as u32 + 1;
+            let gutter = match by_line.get(&line) {
+                Some(l) if l.start == l.end => format!("p={}", f(&l.start)),
+                Some(l) => format!("p={}..{}", f(&l.start), f(&l.end)),
+                None => String::new(),
+            };
+            let _ = writeln!(out, "{line:>5} {gutter:<w$}| {text}");
+            if show_rle && by_line.contains_key(&line) {
+                let _ = writeln!(out, "{:>5} {:<w$}|   ({})", "", "", rle(&p, line));
             }
         }
     }
@@ -427,7 +489,7 @@ fn cmd_run(file: &PathBuf, sem: &Sem, io: &Io, view: &View, dump_markers: bool, 
         let mut v = json!({
             "status": status,
             "steps": m.steps,
-            "output": String::from_utf8_lossy(&m.out),
+            "output": snapshot::escape_bytes(&m.out),
             "output_len": m.out.len(),
             "input_consumed": m.inpos,
             "state": snap,
@@ -447,7 +509,7 @@ fn cmd_run(file: &PathBuf, sem: &Sem, io: &Io, view: &View, dump_markers: bool, 
             if !m.out.is_empty() && !m.out.ends_with(b"\n") {
                 eprintln!();
             }
-            eprintln!("bfdev: {status}: {}", f.message());
+            let _ = f;
             eprint!("{}", render(&snap, &p.name));
         }
     }
@@ -479,8 +541,9 @@ fn cmd_debug(
     let win = window(view, json);
     let mut bps: HashMap<usize, Vec<String>> = HashMap::new();
     for b in breaks {
-        let i = p.resolve_location(b).unwrap_or_else(|e| die(json, 2, &e));
-        bps.entry(i).or_default().push(b.clone());
+        for i in p.resolve_locations(b).unwrap_or_else(|e| die(json, 2, &e)) {
+            bps.entry(i).or_default().push(b.clone());
+        }
     }
     let conds: Vec<Cond> = when.iter().map(|w| parse_cond(w).unwrap_or_else(|e| die(json, 2, &e))).collect();
     let markers = !no_markers;
@@ -556,7 +619,7 @@ fn cmd_debug(
                 stop = Some(Stop { reason: "step", detail: Some(format!("step {}", m.steps)) });
             }
             for (k, c) in conds.iter().enumerate() {
-                let now = m.eval(c).0;
+                let now = m.eval(c).map(|r| r.0).unwrap_or(false);
                 if now && !cond_prev[k] && stop.is_none() {
                     stop = Some(Stop { reason: "condition", detail: Some(c.text.clone()) });
                 }
@@ -729,19 +792,27 @@ fn cmd_profile(file: &PathBuf, sem: &Sem, io: &Io, top: usize, json: bool) -> i3
     }
     let total = m.steps.max(1) as f64;
     let share = |s: u64| (s as f64 / total * 1000.0).round() / 10.0;
+    let is_open = |i: usize| p.ops[i].kind == OpKind::Cmd(source::Cmd::Open);
+    let inclusive = |i: usize| prefix[p.jump[i] as usize + 1] - prefix[i];
+    let mut child_steps = vec![0u64; n];
+    for i in 0..n {
+        if is_open(i) && p.parent[i] != source::NONE {
+            child_steps[p.parent[i] as usize] += inclusive(i);
+        }
+    }
     let mut loops: Vec<Value> = Vec::new();
     for i in 0..n {
-        if p.ops[i].kind == OpKind::Cmd(source::Cmd::Open) && entries[i] > 0 {
-            let c = p.jump[i] as usize;
-            let steps = prefix[c + 1] - prefix[i];
+        if is_open(i) && entries[i] > 0 {
+            let steps = inclusive(i);
+            let own = steps - child_steps[i];
             loops.push(json!({
                 "line": p.ops[i].pos.line, "col": p.ops[i].pos.col, "label": p.loop_label(i),
-                "entries": entries[i], "iterations": iters[i], "steps": steps,
-                "share": share(steps), "depth": p.enclosing(i).len(),
+                "entries": entries[i], "iterations": iters[i], "steps": steps, "self_steps": own,
+                "share": share(steps), "self_share": share(own), "depth": p.enclosing(i).len(),
             }));
         }
     }
-    loops.sort_by(|a, b| b["steps"].as_u64().cmp(&a["steps"].as_u64()).then(b["depth"].as_u64().cmp(&a["depth"].as_u64())));
+    loops.sort_by(|a, b| b["self_steps"].as_u64().cmp(&a["self_steps"].as_u64()).then(b["steps"].as_u64().cmp(&a["steps"].as_u64())));
     loops.truncate(top);
     let mut per_line: HashMap<u32, u64> = HashMap::new();
     for i in 0..n {
@@ -766,12 +837,14 @@ fn cmd_profile(file: &PathBuf, sem: &Sem, io: &Io, top: usize, json: bool) -> i3
         if let Some(f) = fault {
             println!("error: {}", f["message"].as_str().unwrap_or(""));
         }
-        println!("\nhottest loops (steps include nested loops):");
-        println!("{:>14} {:>6} {:>12} {:>14}  location", "steps", "share", "entries", "iterations");
+        println!("\nhottest loops (self = excluding nested loops; total = including them):");
+        println!("{:>14} {:>6} {:>14} {:>6} {:>12} {:>14}  location", "self", "", "total", "", "entries", "iterations");
         for l in &loops {
             let lab = l["label"].as_str().unwrap_or("");
             println!(
-                "{:>14} {:>5.1}% {:>12} {:>14}  {}:{}{}",
+                "{:>14} {:>5.1}% {:>14} {:>5.1}% {:>12} {:>14}  {}:{}{}",
+                l["self_steps"].as_u64().unwrap_or(0),
+                l["self_share"].as_f64().unwrap_or(0.0),
                 l["steps"].as_u64().unwrap_or(0),
                 l["share"].as_f64().unwrap_or(0.0),
                 l["entries"].as_u64().unwrap_or(0),
@@ -807,9 +880,11 @@ fn cmd_test(paths: &[PathBuf], filter: Option<&str>, json: bool) -> i32 {
         );
     } else {
         for r in &all {
-            println!("{} {} :: {} ({} steps)", if r.ok { "ok  " } else { "FAIL" }, r.file, r.name, r.steps);
+            println!("{} {} :: {} ({} steps, {} ms)", if r.ok { "ok  " } else { "FAIL" }, r.file, r.name, r.steps, r.ms);
             for f in &r.failures {
-                println!("     {}: expected {} got {}", f.what, f.expected, f.actual);
+                if f.what != "setup" {
+                    println!("     {}: expected {} got {}", f.what, f.expected, f.actual);
+                }
                 if let Some(d) = &f.detail {
                     println!("     {d}");
                 }
@@ -849,11 +924,16 @@ fn cmd_strip(file: &PathBuf, keep_lines: bool, keep_markers: bool, json: bool) -
 }
 
 fn main() {
+    // Exit quietly when stdout is closed early (e.g. `bfdev annotate x.bf | head`).
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let j = cli.json;
     let code = match &cli.cmd {
-        Command::Check { file } => cmd_check(file, j),
-        Command::Annotate { file } => cmd_annotate(file, j),
+        Command::Check { file, allow, loops } => cmd_check(file, allow, *loops, j),
+        Command::Annotate { file, rle } => cmd_annotate(file, *rle, j),
         Command::Run { file, sem, io, view, dump_markers } => cmd_run(file, sem, io, view, *dump_markers, j),
         Command::Debug { file, sem, io, view, breaks, hit, until_step, when, stops, no_markers } => {
             cmd_debug(file, sem, io, view, breaks, *hit, *until_step, when, *stops, *no_markers, j)

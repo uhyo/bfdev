@@ -97,27 +97,54 @@ impl CmpOp {
     }
 }
 
+/// Where a cell address is counted from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Base {
+    /// `@5`: absolute cell index
+    Abs,
+    /// `@+1`, `@-2`: relative to the pointer
+    Ptr,
+    /// `@F+3`, `@total`: relative to a `{mark F}` or a `{layout}` name
+    Name(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Addr {
+    pub base: Base,
+    pub off: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lhs {
     /// `p`: pointer position
     Ptr,
+    /// `p%N`: pointer position modulo N
+    PtrMod(i64),
     /// `c`: current cell
     Cell,
-    /// `@N`: cell at absolute index N
-    At(i64),
-    /// `@N:M`: every cell in N..=M
-    Range(i64, i64),
+    /// `@N`, `@+1`, `@F+3`, `name`: one cell
+    At(Addr),
+    /// `@N:M`, `@+1:+8`, `@F+1:F+8`: every cell in the range
+    Range(Addr, Addr),
     /// `steps`
     Steps,
     /// `out`: number of output bytes so far
     OutLen,
 }
 
+/// Right-hand side of a comparison.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rhs {
+    Int(i64),
+    /// `F+3`: the position recorded by `{mark F}`, plus an offset
+    Mark(String, i64),
+}
+
 #[derive(Clone, Debug)]
 pub struct Cond {
     pub lhs: Lhs,
     pub op: CmpOp,
-    pub value: i64,
+    pub rhs: Rhs,
     pub text: String,
 }
 
@@ -127,6 +154,8 @@ pub struct Annotation {
     pub pos: Pos,
     pub text: String,
     pub conds: Vec<Cond>,
+    /// `{mark F}`: record the pointer position under this name.
+    pub marks: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -168,6 +197,8 @@ pub struct Program {
     pub parent: Vec<u32>,
     pub annots: Vec<Annotation>,
     pub pragmas: Vec<(String, String, Pos)>,
+    /// `{layout ...}` names: name -> address.
+    pub layout: Vec<(String, Addr)>,
     pub line_comment: Vec<String>,
     pub line_prose: Vec<String>,
     pub line_has_ops: Vec<bool>,
@@ -177,8 +208,9 @@ pub struct Program {
 pub const NONE: u32 = u32::MAX;
 
 pub enum Annotated {
-    Assert(Vec<Cond>),
+    Assert(Vec<Cond>, Vec<String>),
     Config(Vec<(String, String)>),
+    Layout(Vec<(String, Addr)>),
 }
 
 fn tokenize(s: &str) -> Vec<String> {
@@ -216,6 +248,13 @@ fn tokenize(s: &str) -> Vec<String> {
     out
 }
 
+fn is_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+const RESERVED: [&str; 10] = ["p", "ptr", "c", "cell", "steps", "out", "mark", "assert", "config", "layout"];
+
 pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     let toks = tokenize(text);
     if toks.is_empty() {
@@ -231,19 +270,60 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
         }
         return Ok(Annotated::Config(pairs));
     }
-    let start = if toks[0] == "assert" { 1 } else { 0 };
-    let conds = toks[start..].iter().map(|t| parse_cond(t)).collect::<Result<Vec<_>, _>>()?;
-    if conds.is_empty() {
+    if toks[0] == "layout" {
+        let mut rest = &toks[1..];
+        let base = match rest.first() {
+            Some(t) if t.ends_with(':') => {
+                let n = &t[..t.len() - 1];
+                if !is_ident(n) {
+                    return Err(format!("`{t}`: expected a mark name followed by `:`"));
+                }
+                rest = &rest[1..];
+                Base::Name(n.to_string())
+            }
+            _ => Base::Abs,
+        };
+        let mut out = Vec::new();
+        for tok in rest {
+            let (n, v) = tok.split_once('=').ok_or_else(|| format!("layout item `{tok}` must be name=offset"))?;
+            if !is_ident(n) || RESERVED.contains(&n) {
+                return Err(format!("`{n}` cannot be used as a cell name"));
+            }
+            let off = v.trim_start_matches('+').parse::<i64>().map_err(|_| format!("`{v}` is not an offset"))?;
+            out.push((n.to_string(), Addr { base: base.clone(), off }));
+        }
+        if out.is_empty() {
+            return Err("empty layout".into());
+        }
+        return Ok(Annotated::Layout(out));
+    }
+    let mut conds = Vec::new();
+    let mut marks = Vec::new();
+    let mut i = if toks[0] == "assert" { 1 } else { 0 };
+    while i < toks.len() {
+        if toks[i] == "mark" {
+            let n = toks.get(i + 1).ok_or("`mark` needs a name, e.g. {mark F}")?;
+            if !is_ident(n) || RESERVED.contains(&n.as_str()) {
+                return Err(format!("`{n}` cannot be used as a mark name"));
+            }
+            marks.push(n.clone());
+            i += 2;
+            continue;
+        }
+        conds.push(parse_cond(&toks[i])?);
+        i += 1;
+    }
+    if conds.is_empty() && marks.is_empty() {
         return Err("empty assertion".into());
     }
-    Ok(Annotated::Assert(conds))
+    Ok(Annotated::Assert(conds, marks))
 }
 
 pub fn parse_cond(s: &str) -> Result<Cond, String> {
     let s = s.trim();
     let k = s
         .find(['=', '!', '<', '>'])
-        .ok_or_else(|| format!("`{s}`: expected a comparison such as p=3, c!=0 or @5:9=0"))?;
+        .ok_or_else(|| format!("`{s}`: expected a comparison such as p=3, c!=0, @+1=0 or p=F+2"))?;
     let (l, r) = s.split_at(k);
     let (op, rest) = if let Some(x) = r.strip_prefix("==") {
         (CmpOp::Eq, x)
@@ -263,12 +343,37 @@ pub fn parse_cond(s: &str) -> Result<Cond, String> {
         return Err(format!("`{s}`: bad operator"));
     };
     let lhs = parse_lhs(l.trim()).map_err(|e| format!("`{s}`: {e}"))?;
-    let value = parse_value(rest.trim()).map_err(|e| format!("`{s}`: {e}"))?;
-    Ok(Cond { lhs, op, value, text: s.to_string() })
+    let rhs = parse_rhs(rest.trim()).map_err(|e| format!("`{s}`: {e}"))?;
+    Ok(Cond { lhs, op, rhs, text: s.to_string() })
 }
 
 fn parse_i64(s: &str) -> Result<i64, String> {
-    s.trim().parse::<i64>().map_err(|_| format!("`{s}` is not an integer"))
+    s.trim().trim_start_matches('+').parse::<i64>().map_err(|_| format!("`{s}` is not an integer"))
+}
+
+/// `NAME`, `NAME+3`, `NAME-1` -> (NAME, offset)
+fn split_name(s: &str) -> Option<(String, i64)> {
+    let k = s.find(['+', '-']).unwrap_or(s.len());
+    let (n, o) = s.split_at(k);
+    if !is_ident(n) {
+        return None;
+    }
+    let off = if o.is_empty() { 0 } else { o.parse::<i64>().ok()? };
+    Some((n.to_string(), off))
+}
+
+fn parse_addr(a: &str) -> Result<Addr, String> {
+    let a = a.trim();
+    if a.starts_with('+') || a.starts_with('-') {
+        return Ok(Addr { base: Base::Ptr, off: parse_i64(a)? });
+    }
+    if let Ok(n) = a.parse::<i64>() {
+        return Ok(Addr { base: Base::Abs, off: n });
+    }
+    match split_name(a) {
+        Some((n, off)) => Ok(Addr { base: Base::Name(n), off }),
+        None => Err(format!("`@{a}` is not a cell address (use @5, @+1, @-2, @F+3 or @name)")),
+    }
 }
 
 fn parse_lhs(l: &str) -> Result<Lhs, String> {
@@ -277,23 +382,34 @@ fn parse_lhs(l: &str) -> Result<Lhs, String> {
         "c" | "cell" => Lhs::Cell,
         "steps" => Lhs::Steps,
         "out" => Lhs::OutLen,
+        _ if l.starts_with("p%") || l.starts_with("ptr%") => {
+            let m = parse_i64(l.split_once('%').unwrap().1)?;
+            if m <= 0 {
+                return Err("the modulus must be positive".into());
+            }
+            Lhs::PtrMod(m)
+        }
         _ if l.starts_with('@') => {
             let b = &l[1..];
             if let Some((a, c)) = b.split_once(':') {
-                let (a, c) = (parse_i64(a)?, parse_i64(c)?);
-                if a > c {
+                let (a, c) = (parse_addr(a)?, parse_addr(c)?);
+                if a.base == c.base && a.off > c.off {
                     return Err("range start is after range end".into());
                 }
                 Lhs::Range(a, c)
             } else {
-                Lhs::At(parse_i64(b)?)
+                Lhs::At(parse_addr(b)?)
             }
         }
-        _ => return Err(format!("unknown left side `{l}` (use p, c, @N, @N:M, steps or out)")),
+        _ if is_ident(l) || split_name(l).is_some() => {
+            let (n, off) = split_name(l).unwrap();
+            Lhs::At(Addr { base: Base::Name(n), off })
+        }
+        _ => return Err(format!("unknown left side `{l}` (use p, p%N, c, @N, @+N, @F+N, a layout name, steps or out)")),
     })
 }
 
-fn parse_value(v: &str) -> Result<i64, String> {
+fn parse_rhs(v: &str) -> Result<Rhs, String> {
     let chars: Vec<char> = v.chars().collect();
     if chars.len() >= 3 && chars[0] == '\'' && chars[chars.len() - 1] == '\'' {
         let inner: String = chars[1..chars.len() - 1].iter().collect();
@@ -307,12 +423,18 @@ fn parse_value(v: &str) -> Result<i64, String> {
             s if s.chars().count() == 1 => s.chars().next().unwrap(),
             _ => return Err(format!("bad character literal {v}")),
         };
-        return Ok(c as i64);
+        return Ok(Rhs::Int(c as i64));
     }
     if let Some(h) = v.strip_prefix("0x") {
-        return i64::from_str_radix(h, 16).map_err(|_| format!("`{v}` is not a number"));
+        return i64::from_str_radix(h, 16).map(Rhs::Int).map_err(|_| format!("`{v}` is not a number"));
     }
-    v.parse::<i64>().map_err(|_| format!("`{v}` is not a number"))
+    if let Ok(n) = v.parse::<i64>() {
+        return Ok(Rhs::Int(n));
+    }
+    match split_name(v) {
+        Some((n, off)) => Ok(Rhs::Mark(n, off)),
+        None => Err(format!("`{v}` is not a number or a mark such as F+2")),
+    }
 }
 
 impl Program {
@@ -323,6 +445,7 @@ impl Program {
         let mut ops: Vec<Op> = Vec::new();
         let mut annots = Vec::new();
         let mut pragmas = Vec::new();
+        let mut layout: Vec<(String, Addr)> = Vec::new();
         let mut diags = Vec::new();
         let mut line_comment = vec![String::new(); n];
         let mut line_prose = vec![String::new(); n];
@@ -348,6 +471,16 @@ impl Program {
                     j += 1;
                 }
                 let text: String = chars[i + 2..j].iter().collect();
+                if let Some(a) = text.find('{') {
+                    if text[a..].contains('}') {
+                        diags.push(Diag::new(
+                            Severity::Warning,
+                            "annotation-in-comment",
+                            pos,
+                            "`{...}` inside a `//` comment is ignored; put annotations outside comments",
+                        ));
+                    }
+                }
                 line_comment[li] = text.trim().trim_end_matches('\r').to_string();
                 col += (j - i) as u32;
                 i = j;
@@ -376,10 +509,19 @@ impl Program {
                 }
                 let text: String = chars[i + 1..j].iter().collect();
                 match parse_annotation(&text) {
-                    Ok(Annotated::Assert(conds)) => {
+                    Ok(Annotated::Assert(conds, marks)) => {
                         let id = annots.len() as u32;
-                        annots.push(Annotation { pos, text: text.trim().to_string(), conds });
+                        annots.push(Annotation { pos, text: text.trim().to_string(), conds, marks });
                         ops.push(Op { kind: OpKind::Assert(id), pos });
+                    }
+                    Ok(Annotated::Layout(items)) => {
+                        for (n, a) in items {
+                            if layout.iter().any(|(m, _)| *m == n) {
+                                diags.push(Diag::new(Severity::Error, "bad-annotation", pos, format!("cell name `{n}` is defined twice")));
+                            } else {
+                                layout.push((n, a));
+                            }
+                        }
                     }
                     Ok(Annotated::Config(ps)) => {
                         for (k, v) in ps {
@@ -482,6 +624,7 @@ impl Program {
             parent,
             annots,
             pragmas,
+            layout,
             line_comment,
             line_prose,
             line_has_ops,
@@ -500,10 +643,18 @@ impl Program {
             self.line_comment[l].clone()
         } else if !self.line_prose[l].is_empty() {
             self.line_prose[l].clone()
-        } else if l > 0 && !self.line_has_ops[l - 1] && !self.line_comment[l - 1].is_empty() {
-            self.line_comment[l - 1].clone()
         } else {
-            String::new()
+            // the nearest comment on the lines just above that have no code
+            let mut k = l;
+            let mut found = String::new();
+            while k > 0 && l - k < 10 && !self.line_has_ops[k - 1] {
+                k -= 1;
+                if !self.line_comment[k].is_empty() {
+                    found = self.line_comment[k].clone();
+                    break;
+                }
+            }
+            found
         };
         if s.chars().count() > 60 {
             s = s.chars().take(57).collect::<String>() + "...";
@@ -531,20 +682,44 @@ impl Program {
     }
 
     /// Resolve "L" or "L:C" to the first op on line L at or after column C.
-    pub fn resolve_location(&self, spec: &str) -> Result<usize, String> {
+    /// Anything else is searched for in comments: each line whose comment contains
+    /// the text gives a breakpoint at its first command (or the next command after it).
+    pub fn resolve_locations(&self, spec: &str) -> Result<Vec<usize>, String> {
         let (l, c) = match spec.split_once(':') {
             Some((l, c)) => (l, Some(c)),
             None => (spec, None),
         };
-        let line: u32 = l.trim().parse().map_err(|_| format!("bad location `{spec}` (use LINE or LINE:COL)"))?;
-        let col: u32 = match c {
-            Some(c) => c.trim().parse().map_err(|_| format!("bad location `{spec}` (use LINE or LINE:COL)"))?,
-            None => 1,
-        };
-        self.ops
-            .iter()
-            .position(|o| o.pos.line == line && o.pos.col >= col)
-            .ok_or_else(|| format!("no command on line {line} at or after column {col}"))
+        if let Ok(line) = l.trim().parse::<u32>() {
+            let col: u32 = match c {
+                Some(c) => c.trim().parse().map_err(|_| format!("bad location `{spec}` (use LINE, LINE:COL or comment text)"))?,
+                None => 1,
+            };
+            return self
+                .ops
+                .iter()
+                .position(|o| o.pos.line == line && o.pos.col >= col)
+                .map(|i| vec![i])
+                .ok_or_else(|| format!("no command on line {line} at or after column {col}"));
+        }
+        let mut found = Vec::new();
+        for (li, com) in self.line_comment.iter().enumerate() {
+            if com.contains(spec) {
+                let line = li as u32 + 1;
+                if let Some(i) = self.ops.iter().position(|o| o.pos.line >= line) {
+                    if !found.contains(&i) {
+                        found.push(i);
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            return Err(format!("no `//` comment contains `{spec}`"));
+        }
+        Ok(found)
+    }
+
+    pub fn names(&self) -> std::collections::HashMap<String, Addr> {
+        self.layout.iter().cloned().collect()
     }
 }
 
@@ -578,9 +753,17 @@ mod tests {
         let p = Program::parse("t", "{config cells=16 eof=keep}+{p=0 c=1 @0:3>=0 c!=','}");
         assert_eq!(p.pragmas.len(), 2);
         assert_eq!(p.annots[0].conds.len(), 4);
-        assert_eq!(p.annots[0].conds[3].value, ',' as i64);
-        let p = Program::parse("t", "{x=1}");
+        assert_eq!(p.annots[0].conds[3].rhs, Rhs::Int(',' as i64));
+        let p = Program::parse("t", "{layout F: T=-1 N=+1}{mark F p=F+0 @+1:+8=0 T>=2 p%9=0}");
+        assert!(p.diags.is_empty(), "{:?}", p.diags);
+        assert_eq!(p.layout[0], ("T".to_string(), Addr { base: Base::Name("F".into()), off: -1 }));
+        assert_eq!(p.annots[0].marks, vec!["F".to_string()]);
+        assert_eq!(p.annots[0].conds[0].rhs, Rhs::Mark("F".into(), 0));
+        assert_eq!(p.annots[0].conds[3].lhs, Lhs::PtrMod(9));
+        let p = Program::parse("t", "{x=1 =2}");
         assert_eq!(p.diags[0].code, "bad-annotation");
+        let p = Program::parse("t", "+ // note {p=1}");
+        assert_eq!(p.diags[0].code, "annotation-in-comment");
     }
 
     #[test]

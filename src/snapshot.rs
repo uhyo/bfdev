@@ -58,6 +58,13 @@ pub struct OutView {
 }
 
 #[derive(Serialize)]
+pub struct NamedCell {
+    pub name: String,
+    pub cell: i64,
+    pub value: u32,
+}
+
+#[derive(Serialize)]
 pub struct Snapshot {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,11 +80,28 @@ pub struct Snapshot {
     pub tape: TapeView,
     pub output: OutView,
     pub input_consumed: usize,
+    /// Positions recorded by `{mark NAME}`.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub marks: serde_json::Map<String, Value>,
+    /// `{layout}` names that can be resolved right now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<NamedCell>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
+    #[serde(skip)]
+    pub max: u32,
 }
 
 pub const OUTPUT_TAIL: usize = 512;
+
+/// Output bytes as text: as-is when they are valid UTF-8, otherwise with
+/// escapes for bytes that are not printable ASCII (\n, \xff, ...).
+pub fn escape_bytes(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => b.escape_ascii().to_string(),
+    }
+}
 
 pub fn fault_json(f: &Fault) -> Value {
     let mut v = serde_json::to_value(f).unwrap();
@@ -113,7 +137,10 @@ pub fn snapshot(p: &Program, m: &Machine, pc: Option<usize>, reason: &str, detai
     };
     let cells = (a..=b).map(|i| m.at(i)).collect();
     let out = &m.out;
-    let tail_start = out.len().saturating_sub(OUTPUT_TAIL);
+    let mut tail_start = out.len().saturating_sub(OUTPUT_TAIL);
+    while tail_start > 0 && tail_start < out.len() && (out[tail_start] & 0xC0) == 0x80 && out.len() - tail_start < OUTPUT_TAIL + 3 {
+        tail_start -= 1;
+    }
     Snapshot {
         reason: reason.to_string(),
         detail,
@@ -123,9 +150,34 @@ pub fn snapshot(p: &Program, m: &Machine, pc: Option<usize>, reason: &str, detai
         ptr,
         cell: m.cell(),
         tape: TapeView { start: a, cells, nonzero_extent: m.nonzero_extent().map(|(x, y)| [x, y]) },
-        output: OutView { len: out.len(), tail: String::from_utf8_lossy(&out[tail_start..]).into_owned(), truncated: tail_start > 0 },
+        output: OutView { len: out.len(), tail: escape_bytes(&out[tail_start..]), truncated: tail_start > 0 },
         input_consumed: m.inpos,
+        marks: marks_json(m),
+        names: names_of(p, m),
         error: fault.map(fault_json),
+        max: m.max,
+    }
+}
+
+fn marks_json(m: &Machine) -> serde_json::Map<String, Value> {
+    let mut v: Vec<_> = m.marks.iter().collect();
+    v.sort();
+    v.into_iter().map(|(k, x)| (k.clone(), Value::from(*x))).collect()
+}
+
+fn names_of(p: &Program, m: &Machine) -> Vec<NamedCell> {
+    p.layout
+        .iter()
+        .filter_map(|(n, a)| m.resolve(a).ok().map(|c| NamedCell { name: n.clone(), cell: c, value: m.at(c) }))
+        .collect()
+}
+
+/// `248` -> `248(-8)` for values in the upper half of the cell range.
+fn val(v: u32, max: u32) -> String {
+    if max >= 255 && v > max / 2 {
+        format!("{v}({})", v as i64 - max as i64 - 1)
+    } else {
+        v.to_string()
     }
 }
 
@@ -153,10 +205,19 @@ pub fn render(s: &Snapshot, file: &str) -> String {
         let lab = if l.label.is_empty() { String::new() } else { format!("  // {}", l.label) };
         o += &format!("{}in loop [ at {}:{}{}\n", "  ".repeat(i), l.line, l.col, lab);
     }
-    o += &format!("ptr={} cell={}\n", s.ptr, s.cell);
+    o += &format!("ptr={} cell={}\n", s.ptr, val(s.cell, s.max));
+    if !s.marks.is_empty() {
+        let ms: Vec<String> = s.marks.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        o += &format!("marks: {}\n", ms.join(" "));
+    }
+    if !s.names.is_empty() {
+        let ns: Vec<String> = s.names.iter().map(|n| format!("{}(@{})={}", n.name, n.cell, val(n.value, s.max))).collect();
+        o += &format!("names: {}\n", ns.join(" "));
+    }
     let mut cells = Vec::new();
     for (i, v) in s.tape.cells.iter().enumerate() {
         let idx = s.tape.start + i as i64;
+        let v = val(*v, s.max);
         if idx == s.ptr {
             cells.push(format!("[@{idx}={v}]"));
         } else {
@@ -168,7 +229,7 @@ pub fn render(s: &Snapshot, file: &str) -> String {
         o += &format!("non-zero cells span @{a}..@{b}\n");
     }
     o += &format!(
-        "output: {} bytes{}: {:?}\n",
+        "output: {} bytes{}: \"{}\"\n",
         s.output.len,
         if s.output.truncated { " (tail)" } else { "" },
         s.output.tail

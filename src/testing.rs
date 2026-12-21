@@ -67,10 +67,20 @@ pub struct Case {
     pub input: String,
     /// Raw input bytes (used instead of `input`, for bytes TOML strings cannot express).
     pub input_bytes: Option<Vec<u8>>,
+    /// Read the input from a file, relative to the test file.
+    pub input_file: Option<String>,
     pub output: Option<String>,
+    /// Expected output as raw bytes.
+    pub output_bytes: Option<Vec<u8>>,
+    /// Expected output read from a file, relative to the test file.
+    pub output_file: Option<String>,
     pub tape: Option<Vec<u32>>,
     pub ptr: Option<i64>,
+    /// Expected cells from @0 on. Cells after the list are not checked unless `rest_zero` is set.
     pub expect_tape: Option<Vec<u32>>,
+    /// With `expect_tape`: also require every cell after the list to be 0.
+    #[serde(default)]
+    pub rest_zero: bool,
     pub expect_ptr: Option<i64>,
     /// Expected fault kind, e.g. "negative_pointer" or "assert_failed".
     pub expect_error: Option<String>,
@@ -92,6 +102,7 @@ pub struct CaseResult {
     pub name: String,
     pub ok: bool,
     pub steps: u64,
+    pub ms: u64,
     pub failures: Vec<Failure>,
 }
 
@@ -119,7 +130,7 @@ pub fn collect(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn show(b: &[u8]) -> String {
-    format!("{:?}", String::from_utf8_lossy(b))
+    format!("\"{}\"", crate::snapshot::escape_bytes(b))
 }
 
 pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
@@ -129,6 +140,7 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
         name: name.to_string(),
         ok: false,
         steps: 0,
+        ms: 0,
         failures: vec![Failure { what: "setup".into(), expected: String::new(), actual: String::new(), detail: Some(msg) }],
     };
     let text = match std::fs::read_to_string(path) {
@@ -186,8 +198,37 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
             results.push(err(&name, e));
             continue;
         }
-        let input = case.input_bytes.clone().unwrap_or_else(|| case.input.as_bytes().to_vec());
+        let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("cannot read {}: {e}", dir.join(f).display()));
+        let input = match (&case.input_file, &case.input_bytes) {
+            (Some(f), _) => match read(f) {
+                Ok(b) => b,
+                Err(e) => {
+                    results.push(err(&name, e));
+                    continue;
+                }
+            },
+            (None, Some(b)) => b.clone(),
+            (None, None) => case.input.as_bytes().to_vec(),
+        };
+        let expected_out: Option<Vec<u8>> = match (&case.output_file, &case.output_bytes, &case.output) {
+            (Some(f), _, _) => match read(f) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    results.push(err(&name, e));
+                    continue;
+                }
+            },
+            (None, Some(b), _) => Some(b.clone()),
+            (None, None, Some(s)) => Some(s.as_bytes().to_vec()),
+            _ => None,
+        };
+        if expected_out.is_none() && case.expect_tape.is_none() && case.expect_ptr.is_none() && case.expect_error.is_none() {
+            results.push(err(&name, "the case checks nothing: add output, output_bytes, output_file, expect_tape, expect_ptr or expect_error".into()));
+            continue;
+        }
+        let started = std::time::Instant::now();
         let mut m = Machine::new(cfg, input);
+        m.names = p.names();
         if let Err(e) = m.set_initial(case.tape.as_deref().unwrap_or(&[]), case.ptr.unwrap_or(0)) {
             results.push(err(&name, e));
             continue;
@@ -214,26 +255,31 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
             }
             (None, Some(e)) => failures.push(Failure { what: "error".into(), expected: e.clone(), actual: "no error".into(), detail: None }),
         }
-        if let Some(exp) = &case.output {
-            if exp.as_bytes() != m.out.as_slice() {
-                let first = exp.as_bytes().iter().zip(m.out.iter()).position(|(a, b)| a != b).unwrap_or(exp.len().min(m.out.len()));
+        if let Some(exp) = &expected_out {
+            if exp.as_slice() != m.out.as_slice() {
+                let first = exp.iter().zip(m.out.iter()).position(|(a, b)| a != b).unwrap_or(exp.len().min(m.out.len()));
                 failures.push(Failure {
                     what: "output".into(),
-                    expected: show(exp.as_bytes()),
+                    expected: show(exp),
                     actual: show(&m.out),
                     detail: Some(format!("first difference at byte {first}")),
                 });
             }
         }
         if let Some(exp) = &case.expect_tape {
-            let actual: Vec<u32> = (0..exp.len() as i64).map(|i| m.at(i)).collect();
-            if &actual != exp {
-                let first = exp.iter().zip(&actual).position(|(a, b)| a != b).unwrap_or(0);
+            let extent = m.nonzero_extent();
+            let hi = extent.map(|(_, h)| h).unwrap_or(-1).max(exp.len() as i64 - 1);
+            let shown: Vec<u32> = (0..=hi).map(|i| m.at(i)).collect();
+            let prefix_ok = shown.iter().take(exp.len()).eq(exp.iter());
+            let rest_ok = !case.rest_zero || shown.iter().skip(exp.len()).all(|v| *v == 0);
+            if !prefix_ok || !rest_ok {
+                let first = (0..shown.len()).find(|&i| exp.get(i).copied().unwrap_or(0) != shown[i]).unwrap_or(0);
+                let span = extent.map(|(a, b)| format!("; non-zero cells span @{a}..@{b}")).unwrap_or_default();
                 failures.push(Failure {
                     what: "tape".into(),
-                    expected: format!("{exp:?}"),
-                    actual: format!("{actual:?}"),
-                    detail: Some(format!("first difference at @{first}")),
+                    expected: format!("{exp:?}{}", if case.rest_zero { " then zeros" } else { "" }),
+                    actual: format!("{shown:?}"),
+                    detail: Some(format!("first difference at @{first}{span}")),
                 });
             }
         }
@@ -242,7 +288,8 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
                 failures.push(Failure { what: "ptr".into(), expected: exp.to_string(), actual: m.ptr().to_string(), detail: None });
             }
         }
-        results.push(CaseResult { file: fname.clone(), name, ok: failures.is_empty(), steps: m.steps, failures });
+        let ms = started.elapsed().as_millis() as u64;
+        results.push(CaseResult { file: fname.clone(), name, ok: failures.is_empty(), steps: m.steps, ms, failures });
     }
     results
 }
