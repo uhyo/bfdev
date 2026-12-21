@@ -116,7 +116,8 @@ mean nothing there, so name the frame instead:
   with its cell and value, e.g. `names: top(@11)=5 tmp(@14)=0`.
 
 `examples/brackets/brackets.bf` (a bracket-matching checker with a stack) is a complete
-program written this way.
+program written this way. [examples/](examples/README.md) has more, from a decimal printer
+to a sieve of Eratosthenes and a BF interpreter in BF.
 
 ## Commands
 
@@ -193,7 +194,7 @@ and the same error location, which the test suite checks against the plain one o
 ## Tests
 
 ```toml
-# examples/examples.bftest.toml
+# from the test files under examples/
 [[case]]
 name = "rev: word"
 program = "rev.bf"        # relative to this file
@@ -242,11 +243,11 @@ escapes such as `\xff`.
 
 ## Debugging walkthrough
 
-`examples/sum-buggy.bf` should print the sum of two digits but has a bug.
+`examples/sum-buggy/sum-buggy.bf` should print the sum of two digits but has a bug.
 
 ```console
-$ bfdev run examples/sum-buggy.bf -i 34
-== error at examples/sum-buggy.bf:7:1 (step 70)
+$ bfdev run examples/sum-buggy/sum-buggy.bf -i 34
+== error at examples/sum-buggy/sum-buggy.bf:7:1 (step 70)
 error: assertion {p=2 @1<10} failed: `@1<10` but actual value is 12
     7 | {p=2 @1<10}             // @1 should now be a number 0..9
       | ^ next: {assert}
@@ -257,8 +258,8 @@ tape: @0=51 @1=12 [@2=0] @3=0 ...
 `@1` should be 4 but is 12, so the loop before it subtracted 40 instead of 48.
 
 ```console
-$ bfdev debug examples/sum-buggy.bf -i 34 --break 6 --around 2
-== breakpoint at examples/sum-buggy.bf:6:1 (step 9) [6]
+$ bfdev debug examples/sum-buggy/sum-buggy.bf -i 34 --break 6 --around 2
+== breakpoint at examples/sum-buggy/sum-buggy.bf:6:1 (step 9) [6]
     6 | [<-------->-]           // subtract 48 from @1 (counter * 8)
       | ^ next: [
 ptr=2 cell=5

@@ -1,0 +1,147 @@
+# Tests for wordsort.bf. Run with: bfdev test wordsort.bftest.toml
+program = "wordsort.bf"
+
+[[case]]
+name = "single word"
+input = "hello\n"
+output = "hello\n"
+
+[[case]]
+name = "already sorted"
+input = "apple banana cherry date\n"
+output = "apple banana cherry date\n"
+
+[[case]]
+name = "reverse order"
+input = "zebra yak xenops wolf vole\n"
+output = "vole wolf xenops yak zebra\n"
+
+[[case]]
+name = "duplicates are kept"
+input = "b a b a c a\n"
+output = "a a a b b c\n"
+
+[[case]]
+name = "prefixes sort first"
+input = "a ab abc ab\n"
+output = "a ab ab abc\n"
+
+[[case]]
+name = "prefix against longer word in both orders"
+input = "apple app b ap\n"
+output = "ap app apple b\n"
+
+[[case]]
+name = "letters at both ends of the alphabet"
+input = "z a zz aa za az\n"
+output = "a aa az z za zz\n"
+
+[[case]]
+name = "15-letter words differing only in the last letter"
+input = "abcdefghijklmnz abcdefghijklmna abcdefghijklmn\n"
+output = "abcdefghijklmn abcdefghijklmna abcdefghijklmnz\n"
+
+[[case]]
+name = "empty line"
+input = "\n"
+output = "\n"
+
+[[case]]
+name = "empty input (EOF)"
+input = ""
+output = "\n"
+
+[[case]]
+name = "line ended by EOF instead of newline"
+input = "pear fig"
+output = "fig pear\n"
+
+[[case]]
+name = "40 words of 15 letters in reverse order"
+input_file = "rev40.txt"
+output_file = "rev40.out"
+
+[[case]]
+name = "40 words over a b c with many shared prefixes and duplicates"
+input_file = "mixed40.txt"
+output_file = "mixed40.out"
+
+# ---- fragment: the core of the slot compare --------------------------------
+# Tape: x y t e g, pointer on x. x and y are A's and B's letters (copies),
+# g is the result carried in from the slots to the right.
+# Afterwards g = 1 if x > y, g = 0 if x < y, unchanged if x = y; x y t e are 0.
+# The code is the "count x and y down together" loop plus the line after it.
+
+[[case]]
+name = "compare fragment: greater sets g"
+code = "[->>>+<<[-[->+<]>>-<<]>[-<+>]>[->[-]+<<<<[-]>>>]<<<]>[[-]>>>[-]<<<]"
+tape = [5, 3, 0, 0, 0]
+expect_tape = [0, 0, 0, 0, 1]
+expect_ptr = 1
+rest_zero = true
+
+[[case]]
+name = "compare fragment: smaller clears g"
+code = "[->>>+<<[-[->+<]>>-<<]>[-<+>]>[->[-]+<<<<[-]>>>]<<<]>[[-]>>>[-]<<<]"
+tape = [3, 5, 0, 0, 1]
+expect_tape = [0, 0, 0, 0, 0]
+expect_ptr = 1
+rest_zero = true
+
+[[case]]
+name = "compare fragment: equal keeps g"
+code = "[->>>+<<[-[->+<]>>-<<]>[-<+>]>[->[-]+<<<<[-]>>>]<<<]>[[-]>>>[-]<<<]"
+tape = [26, 26, 0, 0, 1]
+expect_tape = [0, 0, 0, 0, 1]
+expect_ptr = 1
+rest_zero = true
+
+[[case]]
+name = "compare fragment: end of A's word (0) against a letter clears g"
+code = "[->>>+<<[-[->+<]>>-<<]>[-<+>]>[->[-]+<<<<[-]>>>]<<<]>[[-]>>>[-]<<<]"
+tape = [0, 12, 0, 0, 1]
+expect_tape = [0, 0, 0, 0, 0]
+expect_ptr = 1
+rest_zero = true
+
+[[case]]
+name = "compare fragment: a letter against the end of B's word sets g"
+code = "[->>>+<<[-[->+<]>>-<<]>[-<+>]>[->[-]+<<<<[-]>>>]<<<]>[[-]>>>[-]<<<]"
+tape = [1, 0, 0, 0, 0]
+expect_tape = [0, 0, 0, 0, 1]
+expect_ptr = 1
+rest_zero = true
+
+# ---- fragment: classifying one input char (read loop, lines "x = char" to the assertion)
+# Tape: m ch x y t e, pointer on m. Exactly one of y (letter), t (space), e (end) becomes 1.
+
+[[case]]
+name = "classify fragment: letter q"
+code = ">>,>>>+<<<[----------[---------------------->>+>-<<<[----------------------------------------------------------------[-<+>]>+>-<<]]]"
+tape = [1]
+input = "q"
+expect_tape = [1, 17, 0, 1, 0, 0]
+expect_ptr = 2
+
+[[case]]
+name = "classify fragment: space"
+code = ">>,>>>+<<<[----------[---------------------->>+>-<<<[----------------------------------------------------------------[-<+>]>+>-<<]]]"
+tape = [1]
+input = " "
+expect_tape = [1, 0, 0, 0, 1, 0]
+expect_ptr = 2
+
+[[case]]
+name = "classify fragment: newline"
+code = ">>,>>>+<<<[----------[---------------------->>+>-<<<[----------------------------------------------------------------[-<+>]>+>-<<]]]"
+tape = [1]
+input = "\n"
+expect_tape = [1, 0, 0, 0, 0, 1]
+expect_ptr = 2
+
+[[case]]
+name = "classify fragment: EOF"
+code = ">>,>>>+<<<[----------[---------------------->>+>-<<<[----------------------------------------------------------------[-<+>]>+>-<<]]]"
+tape = [1]
+expect_tape = [1, 0, 0, 0, 0, 1]
+expect_ptr = 2

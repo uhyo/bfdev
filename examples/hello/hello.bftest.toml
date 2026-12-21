@@ -1,0 +1,6 @@
+# Tests for hello.bf. Run with: bfdev test examples/hello
+program = "hello.bf"
+
+[[case]]
+name = "hello"
+output = "Hello World!\n"
