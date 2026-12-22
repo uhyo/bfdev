@@ -66,9 +66,6 @@ bfdev is built to be driven by AI agents as much as by people:
 - output is **bounded** (step limit, 10 s default timeout, output cap, trace line cap),
 - exit codes tell you what happened without parsing anything.
 
-There is no other language that compiles to BF here. You write the eight commands;
-bfdev only adds things that make them easier to write, check and debug.
-
 Its biggest strength is **verification**. A routine can carry a contract,
 `{requires ...}` ... `{ensures ...}`, and `bfdev prove` shows that the contract holds
 for every input it allows: by running every input when there are few, or with the z3
