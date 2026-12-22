@@ -1,0 +1,16 @@
+{
+  "name": "bfdev",
+  "owner": {
+    "name": "uhyo"
+  },
+  "metadata": {
+    "description": "bfdev: a development environment for writing Brainf*ck directly."
+  },
+  "plugins": [
+    {
+      "name": "bfdev",
+      "source": "./",
+      "description": "Write, run, test, debug and prove Brainf*ck programs with the bfdev CLI."
+    }
+  ]
+}
