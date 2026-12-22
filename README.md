@@ -216,7 +216,8 @@ command at a time (about 140M steps/s) so that they stop at exactly the right st
 command they stand for, so a timeout after 2 seconds can report hundreds of billions
 of steps. The optimized interpreter produces the same count
 and the same error location, which the test suite checks against the plain one on
-200,000 random programs.
+random programs, some of them with marks and assertions (4,000 in `cargo test`;
+`BFDEV_FUZZ=300000 cargo test --release fast_matches` for a longer run).
 
 ## Tests
 

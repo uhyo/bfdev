@@ -167,7 +167,7 @@ pub fn snapshot(p: &Program, m: &Machine, pc: Option<usize>, reason: &str, detai
         input_consumed: m.inpos,
         input_len: m.input.len(),
         last_read: m.last_in,
-        last_mark: m.last_mark.clone(),
+        last_mark: m.last_mark_name(),
         marks: marks_json(m),
         names: names_of(p, m),
         error: fault.map(fault_json),
@@ -176,7 +176,7 @@ pub fn snapshot(p: &Program, m: &Machine, pc: Option<usize>, reason: &str, detai
 }
 
 fn marks_json(m: &Machine) -> serde_json::Map<String, Value> {
-    let mut v: Vec<_> = m.marks.iter().collect();
+    let mut v: Vec<_> = m.marks.iter().collect::<Vec<_>>();
     v.sort();
     v.into_iter().map(|(k, x)| (k.clone(), Value::from(*x))).collect()
 }

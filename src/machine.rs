@@ -1,8 +1,75 @@
 //! Machine state and semantics shared by the fast and the step interpreter.
 
 use crate::source::{Addr, Annotation, Base, Cond, Expr, Lhs};
-use std::collections::HashMap;
 use serde::Serialize;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// A small, fast hasher for the short names used in annotations (the default
+/// SipHash showed up as a third of the run time of annotated hot loops).
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+/// Positions recorded by `{mark NAME}`. Each name gets a slot number once, so that
+/// compiled annotations can read and set marks without hashing.
+#[derive(Default, Clone, Debug)]
+pub struct Marks {
+    index: FxMap<String, u32>,
+    names: Vec<String>,
+    vals: Vec<Option<i64>>,
+}
+
+impl Marks {
+    /// The slot for a name, created if new (the mark stays unset).
+    pub fn slot(&mut self, n: &str) -> u32 {
+        if let Some(&s) = self.index.get(n) {
+            return s;
+        }
+        let s = self.names.len() as u32;
+        self.index.insert(n.to_string(), s);
+        self.names.push(n.to_string());
+        self.vals.push(None);
+        s
+    }
+    pub fn get(&self, n: &str) -> Option<&i64> {
+        self.index.get(n).and_then(|&s| self.vals[s as usize].as_ref())
+    }
+    pub fn contains_key(&self, n: &str) -> bool {
+        self.get(n).is_some()
+    }
+    pub fn insert(&mut self, n: String, v: i64) {
+        let s = self.slot(&n);
+        self.vals[s as usize] = Some(v);
+    }
+    #[inline]
+    pub fn get_slot(&self, s: u32) -> Option<i64> {
+        self.vals[s as usize]
+    }
+    #[inline]
+    pub fn set_slot(&mut self, s: u32, v: Option<i64>) {
+        self.vals[s as usize] = v;
+    }
+    pub fn name(&self, s: u32) -> &str {
+        &self.names[s as usize]
+    }
+    /// The marks that are set, in slot order.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &i64)> {
+        self.names.iter().zip(&self.vals).filter_map(|(n, v)| v.as_ref().map(|v| (n, v)))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -168,13 +235,13 @@ pub struct Machine {
     pub inpos: usize,
     pub steps: u64,
     /// Positions recorded by `{mark NAME}`.
-    pub marks: HashMap<String, i64>,
-    /// The mark set most recently.
-    pub last_mark: Option<String>,
+    pub marks: Marks,
+    /// The slot of the mark set most recently.
+    pub last_mark: Option<u32>,
     /// The last byte `,` read (-1 before any read and after reading past the end).
     pub last_in: i64,
     /// `{layout}` names.
-    pub names: HashMap<String, Addr>,
+    pub names: FxMap<String, Addr>,
 }
 
 impl Machine {
@@ -190,10 +257,10 @@ impl Machine {
             input,
             inpos: 0,
             steps: 0,
-            marks: HashMap::new(),
+            marks: Marks::default(),
             last_mark: None,
             last_in: -1,
-            names: HashMap::new(),
+            names: FxMap::default(),
         }
     }
 
@@ -212,6 +279,11 @@ impl Machine {
         self.ensure(rel, rel).map_err(|f| f.message())?;
         self.idx = (ptr + self.org as i64) as usize;
         Ok(())
+    }
+
+    /// The name of the mark set most recently.
+    pub fn last_mark_name(&self) -> Option<String> {
+        self.last_mark.map(|s| self.marks.name(s).to_string())
     }
 
     /// Set the cell at a logical index, growing the tape if needed.
@@ -549,8 +621,9 @@ impl Machine {
                     note: Some(err),
                 })?,
             };
-            self.marks.insert(n.clone(), v);
-            self.last_mark = Some(n.clone());
+            let slot = self.marks.slot(n);
+            self.marks.set_slot(slot, Some(v));
+            self.last_mark = Some(slot);
         }
         Ok(())
     }
