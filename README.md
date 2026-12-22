@@ -315,6 +315,12 @@ examples, more for complex invariants); when it gives up, prove says so. A failu
 for a loop the cells at the start of the pass that breaks the invariant. A failed
 invariant may mean the code is wrong, or that the invariant says too little.
 
+The solver reasons from what the invariants and inner contracts say, so when they say
+too little it can name inputs that in fact pass. prove runs every counterexample the
+solver finds before it reports a failure. If those inputs pass, the contract is not
+proved (exit 6) and the message says the invariants may say too little; with `auto`,
+running every input then decides it when they fit in `--max-cases`.
+
 #### Contracts inside contracts
 
 A contract inside another one is proved on its own, and the outer proof with `smt`
@@ -364,6 +370,21 @@ sort.bf:22:5 {requires mark C @C+2:C+5=0 modifies @C:C+5}
   proved: the same code and contract as 499:5, proved there (0ms)
 ```
 
+prove also remembers each proved contract between runs, so after an edit only the
+contracts whose code or annotations changed (and the ones around them) are proved
+again. A proof counts as the same when the contract's code and annotations, what its
+names and marks stand for, the cell settings, the method and the bfdev build are all
+unchanged; moving the contract around the file does not matter. Proofs are kept in
+`$BFDEV_CACHE`, else `~/.cache/bfdev/proofs`. `--no-cache` proves everything again,
+and `BFDEV_CACHE=off` turns remembering off. Failures and undecided contracts are
+never remembered.
+
+`exhaustive` runs the code on the same optimized interpreter as `bfdev run` when it
+can tell that the code stays inside the cells the contract names: either every loop
+ends where it started, or the contract names one unbroken range of cells, which each
+operation is checked against. An input that fails is run again one command at a time
+for the exact message. Other contracts are run one command at a time throughout.
+
 `next0` assumes what holds on a real tape: there is always a zero cell further right,
 because cells past the ones in use are 0. The cells on the way must still be ones the
 contract names. `prev0` and left scans assume the same to the left, like other
@@ -377,7 +398,7 @@ assumes the tape reaches as far left as the code moves); one whose `requires` sa
 Options: `--method`, `--line N` (only the contract on that line), `--max-cases`,
 `--max-steps` (per input), `--timeout` (seconds of exhaustive search per contract,
 default 60), `--solver "CMD"` (default `z3 -in -t:20000`, or `$BFDEV_SOLVER`),
-`--emit-smt DIR` (write the solver scripts), `--cells`, `--overflow`. prove does not
+`--emit-smt DIR` (write the solver scripts), `--no-cache`, `--cells`, `--overflow`. prove does not
 handle `,` inside a contract yet, nor `steps`, `out`, `read` or `last` with `smt`.
 
 Install z3 with `apt install z3`, `brew install z3` or `pip install z3-solver`. Only

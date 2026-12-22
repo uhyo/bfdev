@@ -13,6 +13,7 @@
 //! Both methods use the same frame rule: the code may only touch the cells that the
 //! contract names (in requires, ensures or modifies). Touching any other cell fails.
 
+use crate::fast::Halt;
 use crate::machine::{Config, Fault, Machine, Overflow, Watch};
 use crate::source::{AnnKind, Addr, Annotation, Base, BinOp, Cmd, CmpOp, Cond, Contract, Expr, Lhs, OpKind, Pos, Program};
 use serde::Serialize;
@@ -46,6 +47,8 @@ pub struct Options {
     /// A short look with the solver (milliseconds per condition, no retries), when
     /// running every input is the fallback anyway.
     pub quick: Option<u64>,
+    /// Remember proved contracts between runs (see `cache_dir`).
+    pub cache: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -84,6 +87,9 @@ pub struct Outcome {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<Pos>,
     pub millis: u64,
+    /// Proved in an earlier run, with the same code, contract and settings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }
 
 // ---------------------------------------------------------------- setup
@@ -488,8 +494,18 @@ pub fn prove(p: &Program, cfg: &Config, opt: &Options, only_line: Option<u32>) -
         let o = match seen.get(&key).and_then(|&j| done.get(&j).map(|o| (j, o))) {
             Some((j, oj)) if oj.status != "failed" => reuse(p, i, j, oj),
             _ => {
-                seen.insert(key, i);
-                prove_one(p, i, cfg, opt)
+                seen.insert(key.clone(), i);
+                let file = opt.cache.then(|| cache_file(p, i, &key, cfg, opt)).flatten();
+                match file.as_ref().and_then(|f| cache_load(p, i, f)) {
+                    Some(o) => o,
+                    None => {
+                        let o = prove_one(p, i, cfg, opt);
+                        if let Some(f) = &file {
+                            cache_store(p, i, f, &o);
+                        }
+                        o
+                    }
+                }
             }
         };
         // A proof that used an inner contract holds only if that one is proved too.
@@ -590,6 +606,7 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
         state: Vec::new(),
         uses: Vec::new(),
         millis: 0,
+        cached: false,
     };
     match Setup::new(p, c, cfg) {
         Err((m, at)) => {
@@ -610,20 +627,20 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
                 // When every input can be run afterwards, the solver gets a short look.
                 let fits = input_count(&s).is_some_and(|n| n <= opt.max_cases as u128);
                 let quick = Options { quick: if fits { Some(QUICK_MS) } else { None }, ..opt.clone() };
-                smt_any(&s, &quick, &mut o);
+                smt_checked(&s, &quick, &mut o);
                 done = o.status != "unknown";
                 if !done {
                     let why = std::mem::take(&mut o.message);
                     let (at, conds, uses) = (o.at.take(), o.conditions.take(), std::mem::take(&mut o.uses));
                     if exhaustive(&s, opt, &mut o).is_ok() {
-                        if o.status != "unknown" {
+                        if o.status == "proved" {
                             o.message = format!("{} (the solver could not decide it: {why})", o.message);
-                        } else if fits {
+                        } else if o.status == "unknown" && fits {
                             // Running every input ran out of time too: give the solver its full time.
                             o.at = None;
                             o.conditions = None;
                             o.uses.clear();
-                            smt_any(&s, opt, &mut o);
+                            smt_checked(&s, opt, &mut o);
                         }
                         done = true;
                     } else {
@@ -656,7 +673,7 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
                 }
             }
             if !done {
-                smt_any(&s, opt, &mut o);
+                smt_checked(&s, opt, &mut o);
             }
         }
     }
@@ -674,6 +691,122 @@ fn group(n: u128) -> String {
         r.push(ch);
     }
     r
+}
+
+// ---------------------------------------------------------------- cache
+
+/// Where proved contracts are remembered: $BFDEV_CACHE (`off` turns it off), else
+/// $XDG_CACHE_HOME/bfdev/proofs, else ~/.cache/bfdev/proofs.
+fn cache_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    match std::env::var_os("BFDEV_CACHE") {
+        Some(v) if v == "off" || v.is_empty() => None,
+        Some(v) => Some(PathBuf::from(v)),
+        None => std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .map(|d| d.join("bfdev").join("proofs")),
+    }
+}
+
+/// The cache file for contract i. The name is a hash of everything the outcome
+/// depends on: the contract's code and annotations, what the names and marks it
+/// uses stand for, the cell settings, the method, and this build of bfdev.
+fn cache_file(p: &Program, i: usize, key: &str, cfg: &Config, opt: &Options) -> Option<std::path::PathBuf> {
+    use std::fmt::Write as _;
+    use std::hash::{Hash, Hasher};
+    let dir = cache_dir()?;
+    let s = Setup::new(p, &p.contracts[i], cfg).ok()?;
+    let mut k = String::from(key);
+    let sorted = |m: &HashMap<String, i64>| m.iter().map(|(a, b)| (a.clone(), *b)).collect::<BTreeMap<_, _>>();
+    let names: BTreeMap<String, String> = s.names.iter().map(|(a, b)| (a.clone(), format!("{b:?}"))).collect();
+    let pinned: BTreeMap<i64, i64> = s.pinned.iter().map(|(a, b)| (*a, *b)).collect();
+    let bounds: BTreeMap<i64, (i64, i64)> = s.bounds.iter().map(|(a, b)| (*a, *b)).collect();
+    let _ = write!(
+        k,
+        "|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        s.abs, sorted(&s.marks), s.preset, names, s.frame, s.modifies, pinned, bounds, s.spans, s.mod_spans, (cfg.cells, &cfg.overflow, &cfg.eof, cfg.negative)
+    );
+    let exe = std::env::current_exe().ok().and_then(|e| std::fs::metadata(e).ok());
+    let _ = write!(
+        k,
+        "|{:?}|{}|{}|{:?}|{:?}",
+        opt.method,
+        opt.solver.split_whitespace().next().unwrap_or(""),
+        env!("CARGO_PKG_VERSION"),
+        exe.as_ref().map(|m| m.len()),
+        exe.and_then(|m| m.modified().ok())
+    );
+    let mut name = String::new();
+    for salt in [0u8, 1] {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        salt.hash(&mut h);
+        k.hash(&mut h);
+        let _ = write!(name, "{:016x}", h.finish());
+    }
+    Some(dir.join(format!("{name}.json")))
+}
+
+#[derive(Serialize, serde::Deserialize)]
+struct Cached {
+    method: String,
+    message: String,
+    cases: Option<u64>,
+    conditions: Option<usize>,
+    /// Inner contracts used, as the distance of their first op from this one's.
+    uses: Vec<usize>,
+    millis: u64,
+}
+
+fn cache_load(p: &Program, i: usize, f: &std::path::Path) -> Option<Outcome> {
+    let e: Cached = serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()?;
+    let c = &p.contracts[i];
+    let req = &p.annots[c.requires as usize];
+    let uses = e
+        .uses
+        .iter()
+        .map(|d| p.contracts.iter().find(|x| x.start == c.start + d).map(|x| p.annots[x.requires as usize].pos))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Outcome {
+        line: req.pos.line,
+        col: req.pos.col,
+        contract: req.text.clone(),
+        status: "proved",
+        method: if e.method == "smt" { "smt" } else { "exhaustive" },
+        cases: e.cases,
+        failing_cases: None,
+        conditions: e.conditions,
+        message: format!("{} (in an earlier run that took {}ms; the code and contract are unchanged)", e.message, e.millis),
+        at: None,
+        inputs: Vec::new(),
+        state: Vec::new(),
+        uses,
+        millis: 0,
+        cached: true,
+    })
+}
+
+/// Only proofs are kept: a failure or an undecided contract is looked at again.
+fn cache_store(p: &Program, i: usize, f: &std::path::Path, o: &Outcome) {
+    if o.status != "proved" {
+        return;
+    }
+    let c = &p.contracts[i];
+    let pos = |x: &Contract| p.annots[x.requires as usize].pos;
+    let Some(uses) = o.uses.iter().map(|u| p.contracts.iter().find(|x| pos(x) == *u).map(|x| x.start - c.start)).collect::<Option<Vec<_>>>() else {
+        return;
+    };
+    let e = Cached { method: o.method.to_string(), message: o.message.clone(), cases: o.cases, conditions: o.conditions, uses, millis: o.millis };
+    let Some(dir) = f.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    // Write and rename, so that a run alongside never reads half a file.
+    let tmp = dir.join(format!(".{}.{}", std::process::id(), f.file_name().and_then(|n| n.to_str()).unwrap_or("x")));
+    if std::fs::write(&tmp, serde_json::to_string(&e).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, f);
+    }
 }
 
 // ---------------------------------------------------------------- exhaustive
@@ -716,15 +849,52 @@ fn input_count(s: &Setup) -> Option<u128> {
     Some(domains(s).1)
 }
 
+/// The cells (relative to the start) that the ops from..to touch, when the pointer
+/// position of every op is known in advance: every loop ends where it started.
+fn touched(p: &Program, from: usize, to: usize) -> Option<BTreeSet<i64>> {
+    let mut off = 0i64;
+    let mut stack = Vec::new();
+    let mut out = BTreeSet::new();
+    for op in &p.ops[from..to] {
+        match op.kind {
+            OpKind::Cmd(Cmd::Left) => off -= 1,
+            OpKind::Cmd(Cmd::Right) => off += 1,
+            OpKind::Cmd(Cmd::Open) => {
+                out.insert(off);
+                stack.push(off);
+            }
+            OpKind::Cmd(Cmd::Close) => {
+                out.insert(off);
+                if stack.pop() != Some(off) {
+                    return None;
+                }
+            }
+            OpKind::Cmd(_) => {
+                out.insert(off);
+            }
+            _ => {}
+        }
+    }
+    stack.is_empty().then_some(out)
+}
+
 /// Ok when it ran (o is filled in); Err(number of inputs) when there are too many.
 fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
+    exhaustive_with(s, opt, o, None)
+}
+
+/// `only`: run just this input (one value per frame cell, in offset order).
+fn exhaustive_with(s: &Setup, opt: &Options, o: &mut Outcome, only: Option<Vec<i64>>) -> Result<(), u128> {
     if !s.spans.is_empty() || !s.mod_spans.is_empty() {
         // The number of cells depends on the input: there is no finite list to try.
         return Err(u128::MAX);
     }
     let p = s.p;
     let offs: Vec<i64> = s.frame.keys().copied().collect();
-    let (doms, total) = domains(s);
+    let (doms, total) = match only {
+        Some(v) => (v.iter().map(|&x| (x, x)).collect(), 1),
+        None => domains(s),
+    };
     if total > opt.max_cases as u128 {
         return Err(total);
     }
@@ -751,6 +921,25 @@ fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
     let in_frame = |w: &Watch, i: i64| w.contains(i);
     let canns = crate::cann::compile_all(p, &mut m);
     let mut undo = Vec::new();
+    // When every cell the body touches is known in advance and named by the
+    // contract, the optimizing interpreter can run it without watching each step.
+    // Otherwise, when the contract names one unbroken range of cells, it runs with
+    // a check that each op stays inside it.
+    let fixed = touched(p, s.c.start + 1, s.c.end).is_some_and(|t| t.iter().all(|o| watch.contains(base + o)));
+    let range = watch.inside.iter().all(|&b| b);
+    let window = if fixed { (i64::MIN, i64::MAX) } else { (watch.lo, watch.lo + watch.inside.len() as i64 - 1) };
+    let mut fast = (fixed || range)
+        .then(|| {
+            let wrap = m.cfg.overflow == crate::machine::Overflow::Wrap;
+            // The requires and ensures are annotations, so the body starts and ends
+            // on op boundaries of its own.
+            let ir = crate::fast::compile(p, wrap, m.cfg.negative, &Default::default());
+            let entry = ir.iter().position(|o| o.src as usize == s.c.start).map_or(ir.len(), |k| k + 1);
+            let stop = ir.iter().position(|o| o.src as usize == s.c.end).unwrap_or(ir.len());
+            let mut ex = crate::fast::Exec::new(ir, None, false);
+            ex.window = window;
+            (ex, entry, stop)
+        });
     let mut vals: Vec<i64> = doms.iter().map(|d| d.0).collect();
     let (mut ran, mut failing) = (0u64, 0u64);
     let t0 = Instant::now();
@@ -764,22 +953,27 @@ fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
     if total > 0 {
         'cases: loop {
             // Fresh state for this input.
-            for i in wlo..=whi {
-                let _ = m.poke(i, 0);
+            macro_rules! fresh {
+                () => {
+                    for i in wlo..=whi {
+                        let _ = m.poke(i, 0);
+                    }
+                    for (k, &off) in offs.iter().enumerate() {
+                        let _ = m.poke(base + off, vals[k] as u32);
+                    }
+                    m.place(base);
+                    m.marks.unset_all();
+                    for (n, off) in &s.preset {
+                        m.marks.insert(n.clone(), base + off);
+                    }
+                    m.last_mark = None;
+                    m.frames.clear();
+                    m.steps = 0;
+                    m.out.clear();
+                    m.watch = None;
+                };
             }
-            for (k, &off) in offs.iter().enumerate() {
-                let _ = m.poke(base + off, vals[k] as u32);
-            }
-            m.place(base);
-            m.marks.unset_all();
-            for (n, off) in &s.preset {
-                m.marks.insert(n.clone(), base + off);
-            }
-            m.last_mark = None;
-            m.frames.clear();
-            m.steps = 0;
-            m.out.clear();
-            m.watch = None;
+            fresh!();
             let inputs = || {
                 offs.iter()
                     .zip(&vals)
@@ -793,7 +987,23 @@ fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
                 Ok(()) => {
                     ran += 1;
                     m.watch = Some(Watch { lo: watch.lo, inside: watch.inside.clone(), hit: std::cell::Cell::new(None) });
-                    let mut pc = s.c.start + 1;
+                    // The optimizing interpreter decides pass or fail; a failure is run
+                    // again one command at a time for the exact message and place.
+                    let mut clean = false;
+                    if let Some((ex, entry, stop)) = fast.as_mut() {
+                        ex.ip = *entry;
+                        ex.stop = *stop;
+                        m.cfg.max_steps = Some(opt.max_steps.saturating_add(1));
+                        let h = if fixed { ex.run::<false>(&mut m, p, false, false) } else { ex.run_window(&mut m, p) };
+                        m.cfg.max_steps = None;
+                        clean = matches!(h, Halt::End) && m.steps <= opt.max_steps && m.watch.as_ref().unwrap().hit.get().is_none();
+                        if !clean {
+                            fresh!();
+                            let _ = m.apply_annotation(s.req);
+                            m.watch = Some(Watch { lo: watch.lo, inside: watch.inside.clone(), hit: std::cell::Cell::new(None) });
+                        }
+                    }
+                    let mut pc = if clean { s.c.end } else { s.c.start + 1 };
                     while pc < s.c.end {
                         let op = p.ops[pc];
                         if let OpKind::Cmd(Cmd::Inc | Cmd::Dec | Cmd::Out | Cmd::Open | Cmd::Close) = op.kind {
@@ -1189,6 +1399,35 @@ struct Smt<'a> {
     vcs: usize,
     /// Inner contracts used as summaries.
     used: Vec<Pos>,
+}
+
+/// The solver, then a check of its counterexample: with loop invariants and inner
+/// contracts it works from what they say, so when they say too little it can come
+/// up with inputs that in fact pass. Those are run, and only a real failure counts.
+fn smt_checked(s: &Setup, opt: &Options, o: &mut Outcome) {
+    smt_any(s, opt, o);
+    if o.status != "failed" {
+        return;
+    }
+    let vals: Option<Vec<i64>> = s
+        .frame
+        .iter()
+        .map(|(off, name)| s.pinned.get(off).copied().or_else(|| o.inputs.iter().find(|v| &v.name == name).map(|v| v.value)))
+        .collect();
+    let Some(vals) = vals else { return };
+    let mut run = Outcome { status: "unknown", ..o.clone() };
+    let one = Options { timeout: opt.timeout.max(10.0), ..opt.clone() };
+    if exhaustive_with(s, &one, &mut run, Some(vals)).is_err() || run.status == "failed" {
+        return;
+    }
+    let what = o.message.split("; for example").next().unwrap_or("").to_string();
+    o.status = "unknown";
+    o.message = format!(
+        "{what}, going by the loop invariants and inner contracts alone; but the solver's example ({}) passes when run, so they may say too little to prove it",
+        show(&o.inputs)
+    );
+    o.inputs.clear();
+    o.state.clear();
 }
 
 /// The offset method first; when it cannot follow the code, the array method.

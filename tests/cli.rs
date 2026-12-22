@@ -5,7 +5,8 @@ use std::io::Write;
 use std::process::{Command, Output};
 
 fn bfdev(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_bfdev")).args(args).output().expect("run bfdev")
+    // Proofs are not remembered between tests (see proofs_are_remembered).
+    Command::new(env!("CARGO_BIN_EXE_bfdev")).args(args).env("BFDEV_CACHE", "off").output().expect("run bfdev")
 }
 
 fn json(args: &[&str]) -> (Value, i32) {
@@ -525,9 +526,17 @@ fn prove_with_smt() {
     // A broken multiply: the restore loop moves one cell too far.
     let src = std::fs::read_to_string("examples/contracts/multiply.bf").unwrap().replace(">>[-<<+>>]", ">>[-<<<+>>>]");
     let f = temp("mulbug.bf", &src);
+    // The solver alone sees that the invariant breaks, but its example input passes
+    // when run (the break needs a pass of the loop), so it cannot call it a failure...
     let (v, code) = json(&["prove", &f, "--method", "smt"]);
+    assert_eq!(code, 6, "{v}");
+    let msg = v["contracts"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("may break the invariant") && msg.contains("passes when run"), "{v}");
+    // ...and the default then runs every input, which finds the failing ones.
+    let (v, code) = json(&["prove", &f]);
     assert_eq!(code, 4, "{v}");
-    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("may break the invariant"), "{v}");
+    assert_eq!(v["contracts"][0]["method"], "exhaustive", "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("first: a=1 b=1"), "{v}");
     // A loop that is not a known pattern and has no invariant cannot be proved.
     let g = temp("noinv.bf", "{layout M: a=0 b=1 t=2}{requires mark M t=0 modifies a b t}[->[->+<]<]{ensures p=M a=0}\n");
     let (v, code) = json(&["prove", &g, "--method", "smt"]);
@@ -728,4 +737,40 @@ fn compiled_contracts_still_report_failures() {
     let (v, code) = json(&["run", &h, "--tape", "3,0"]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("@C+1=old(@C)+1"), "{v}");
+}
+
+#[test]
+fn proofs_are_remembered() {
+    if !have_solver() {
+        eprintln!("skipped: z3 is not installed");
+        return;
+    }
+    let cache = std::env::temp_dir().join(format!("bfdev-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let prove = |f: &str, extra: &[&str]| -> Value {
+        let mut a = vec!["--json", "prove", f];
+        a.extend_from_slice(extra);
+        let o = Command::new(env!("CARGO_BIN_EXE_bfdev")).args(&a).env("BFDEV_CACHE", &cache).output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stdout));
+        serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap()
+    };
+    let cached = |v: &Value| -> Vec<bool> { v["contracts"].as_array().unwrap().iter().map(|c| c["cached"] == true).collect() };
+    let src = std::fs::read_to_string("examples/contracts/digits.bf").unwrap();
+    let f = temp("cached.bf", &src);
+    // The outer contract (line 9) uses the two divmods as summaries.
+    assert_eq!(cached(&prove(&f, &[])), [false, false, false]);
+    let v = prove(&f, &[]);
+    assert_eq!(cached(&v), [true, true, true]);
+    assert_eq!(v["contracts"][0]["uses"][0]["line"], 11);
+    // Lines added above move the contracts; the inner ones are still found.
+    let f = temp("cached.bf", &format!("// a new first line\n\n{src}"));
+    let v = prove(&f, &[]);
+    assert_eq!(cached(&v), [true, true, true]);
+    assert_eq!(v["contracts"][0]["uses"][0]["line"], 13);
+    // A changed divmod is proved again, and so is the contract around it.
+    let f = temp("cached.bf", &src.replacen("<<<<<<]   // divmod n/10", "<<<<<<]+-   // divmod n/10", 1));
+    let v = prove(&f, &[]);
+    assert_eq!(cached(&v), [false, true, false], "{v}");
+    assert_eq!(cached(&prove(&f, &["--no-cache"])), [false, false, false]);
+    let _ = std::fs::remove_dir_all(&cache);
 }
