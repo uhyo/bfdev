@@ -353,6 +353,13 @@ The counter is 5, not 6: line 5 has one `+` too few.
 - When something hangs, `run` stops at the timeout and shows which loop it was in;
   `profile` shows where the time goes.
 
+## Website
+
+`site/index.html` is a one-page introduction for people; this README stays the
+reference. Open the file in a browser to preview it. It is written by
+`python3 scripts/site.py`, which holds the code samples (copied from real runs), and
+`.github/workflows/pages.yml` publishes `site/` to GitHub Pages.
+
 ## Development
 
 ```sh

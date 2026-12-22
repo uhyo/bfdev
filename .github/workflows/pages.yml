@@ -1,0 +1,38 @@
+# Publishes site/ to GitHub Pages.
+#
+# Before the first run, set Settings > Pages > Source to "GitHub Actions".
+# GitHub Pages for a private repository needs a paid plan, and the site is public
+# either way. So on push this job only runs while the repository is public; it can
+# always be started by hand from the Actions tab.
+name: Pages
+
+on:
+  push:
+    branches: [master]
+    paths: ["site/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
