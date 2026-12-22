@@ -1,0 +1,218 @@
+# Tests for crc32.bf. Run with: bfdev test crc32.bftest.toml
+# Expected values come from python3 -c 'import zlib; print("%08x" % zlib.crc32(data))'.
+# Input bytes must be 1..255: a 0 byte ends the input like EOF (see the header of crc32.bf).
+
+program = "crc32.bf"
+
+# ---- end to end --------------------------------------------------------------
+
+[[case]]
+name = "empty input"
+input = ""
+output = "00000000\n"
+
+[[case]]
+name = "a"
+input = "a"
+output = "e8b7be43\n"
+
+[[case]]
+name = "abc"
+input = "abc"
+output = "352441c2\n"
+
+[[case]]
+name = "123456789 (the standard check value)"
+input = "123456789"
+output = "cbf43926\n"
+
+[[case]]
+name = "hello world and a newline"
+input = "hello world\n"
+output = "af083b2d\n"
+
+[[case]]
+name = "single byte 0x01"
+input_bytes = [1]
+output = "a505df1b\n"
+
+[[case]]
+name = "single byte 0x80 (only the top bit)"
+input_bytes = [128]
+output = "3fba6cad\n"
+
+[[case]]
+name = "single byte 0xff"
+input_bytes = [255]
+output = "ff000000\n"
+
+[[case]]
+name = "100 bytes of 0xff"
+input_file = "ff100.bin"
+output = "03d28681\n"
+
+[[case]]
+name = "all byte values 1..255 ascending"
+input_file = "bytes1to255.bin"
+output = "d0161f87\n"
+
+[[case]]
+name = "all byte values 255..1 descending"
+input_file = "bytes255to1.bin"
+output = "5473aa4d\n"
+
+[[case]]
+name = "all 256 bytes 0..255: the leading 0 ends the input (documented restriction)"
+input_file = "bytes0to255.bin"
+output = "00000000\n"
+
+[[case]]
+name = "a 0 byte ends the input: abc 0 def is the CRC of abc"
+input_bytes = [97, 98, 99, 0, 100, 101, 102]
+output = "352441c2\n"
+
+[[case]]
+name = "10 KB of random bytes 1..255"
+input_file = "rand10k.bin"
+output = "df8c93c7\n"
+
+[[case]]
+name = "10 KB of text"
+input_file = "text10k.txt"
+output = "cba280dd\n"
+
+# ---- routines on a prepared tape (frame R = register bit 0) ------------------
+
+[[case]]
+name = "halve: n = 13 gives q = 6 and f = 1"
+from = "[-<+>>>[-<<<->>+>]<<<[->>>+<<<]>]"
+until = "{p=R-3 n=0 f<2 s=0}"
+marks = { R = 20 }
+ptr = 17
+tape_at = { n = 13 }
+expect_at = { n = 0, q = 6, f = 1, s = 0 }
+expect_ptr = 17
+
+[[case]]
+name = "halve: n = 255 gives q = 127 and f = 1"
+from = "[-<+>>>[-<<<->>+>]<<<[->>>+<<<]>]"
+until = "{p=R-3 n=0 f<2 s=0}"
+marks = { R = 20 }
+ptr = 17
+tape_at = { n = 255 }
+expect_at = { n = 0, q = 127, f = 1, s = 0 }
+
+[[case]]
+name = "halve: n = 2 gives q = 1 and f = 0"
+from = "[-<+>>>[-<<<->>+>]<<<[->>>+<<<]>]"
+until = "{p=R-3 n=0 f<2 s=0}"
+marks = { R = 20 }
+ptr = 17
+tape_at = { n = 2 }
+expect_at = { n = 0, q = 1, f = 0, s = 0 }
+
+[[case]]
+name = "parity: v = 7 toggles f from 0 to 1"
+from = "[-<<<<+>>>[-<<<->>>]<<<[->>>+<<<]>>>>]"
+until = "{p=R v=0 f<2 s=0}"
+marks = { R = 20 }
+ptr = 20
+tape_at = { v = 7, f = 0 }
+expect_at = { v = 0, f = 1, s = 0 }
+expect_ptr = 20
+
+[[case]]
+name = "parity: v = 33 with f = 1 gives f = 0"
+from = "[-<<<<+>>>[-<<<->>>]<<<[->>>+<<<]>>>>]"
+until = "{p=R v=0 f<2 s=0}"
+marks = { R = 20 }
+ptr = 20
+tape_at = { v = 33, f = 1 }
+expect_at = { v = 0, f = 0, s = 0 }
+
+[[case]]
+name = "parity: v = 0 leaves f = 1"
+from = "[-<<<<+>>>[-<<<->>>]<<<[->>>+<<<]>>>>]"
+until = "{p=R v=0 f<2 s=0}"
+marks = { R = 20 }
+ptr = 20
+tape_at = { v = 0, f = 1 }
+expect_at = { v = 0, f = 1 }
+
+[[case]]
+name = "poly: f = 1 adds 1 at R+1+j for the 14 bits of 0xEDB88320"
+from = "at f: if set xor in the polynomial"
+until = "{p=R-1 f=0 v=0}"
+marks = { R = 20 }
+ptr = 20   # the from line starts with < (from v to f)
+tape_at = { f = 1, "R+6" = 4 }
+expect_tape = [0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,5,0,0,1, 1,0,0,0,0,0,1,0,0,0, 1,1,1,0,1,1,0,1,1,0, 1,1,1,0]
+rest_zero = true
+expect_ptr = 19
+
+[[case]]
+name = "poly: f = 0 changes nothing"
+from = "at f: if set xor in the polynomial"
+until = "{p=R-1 f=0 v=0}"
+marks = { R = 20 }
+ptr = 20   # the from line starts with < (from v to f)
+tape_at = { f = 0, "R+6" = 4 }
+expect_at = { "R+6" = 4, "R+9" = 0, "R+32" = 0 }
+expect_ptr = 19
+
+[[case]]
+name = "one round: register all 1 (init) and n = 2: bit 0 is 1 so the polynomial goes in"
+from = "round: at n"
+until = "<<<<[->+<]>-"
+marks = { R = 20 }
+ptr = 15
+tape = [0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,8,0,2,0,0, 1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1, 1,1]
+expect_tape = [0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,8,0,0,1,0, 0,1,1,1,1,1,2,1,1,2, 2,1,1,1,1,1,2,1,1,1, 2,2,2,1,2,2,1,2,2,1, 2,2,1]
+rest_zero = true
+expect_ptr = 19
+
+[[case]]
+name = "digit: parities 0 2 1 4 (+1 final xor) are bits 1 1 0 1 and print b"
+from = "at bit 3 (N+3)"
+until = "K moves 4 left"
+marks = { N = 30 }
+ptr = 43
+tape_at = { "N+0" = 0, "N+1" = 2, "N+2" = 1, "N+3" = 4, K = 3 }
+output = "b"
+expect_at = { "N+0" = 0, "N+3" = 0, g = 0, t = 0, D = 0, dcp = 0, dq = 0, "N+8" = 0, "N+9" = 0, K = 3 }
+
+[[case]]
+name = "digit: all parities odd (+1 makes them even) print 0"
+from = "at bit 3 (N+3)"
+until = "K moves 4 left"
+marks = { N = 30 }
+ptr = 43
+tape_at = { "N+0" = 1, "N+1" = 3, "N+2" = 33, "N+3" = 255, K = 1 }
+output = "0"
+
+[[case]]
+name = "digit: all parities even print f"
+from = "at bit 3 (N+3)"
+until = "K moves 4 left"
+marks = { N = 30 }
+ptr = 43
+tape_at = { "N+0" = 0, "N+1" = 2, "N+2" = 32, "N+3" = 0, K = 1 }
+output = "f"
+
+[[case]]
+name = "digit: 9 (the largest decimal digit) prints 9"
+from = "at bit 3 (N+3)"
+until = "K moves 4 left"
+marks = { N = 30 }
+ptr = 43
+tape_at = { "N+0" = 0, "N+1" = 1, "N+2" = 1, "N+3" = 0, K = 1 }
+output = "9"
+
+[[case]]
+name = "digit: 10 prints a"
+from = "at bit 3 (N+3)"
+until = "K moves 4 left"
+marks = { N = 30 }
+ptr = 43
+tape_at = { "N+0" = 1, "N+1" = 0, "N+2" = 1, "N+3" = 0, K = 1 }
+output = "a"

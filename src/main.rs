@@ -882,7 +882,9 @@ fn cmd_profile(file: &PathBuf, sem: &Sem, io: &Io, top: usize, json: bool) -> i3
         }
         println!("\nhottest lines:");
         for (l, s) in &lines {
-            println!("{:>14} {:>5.1}%  {:>5} | {}", s, share(*s), l, p.lines[(*l - 1) as usize]);
+            let text = &p.lines[(*l - 1) as usize];
+            let short: String = if text.chars().count() > 100 { text.chars().take(97).collect::<String>() + "..." } else { text.clone() };
+            println!("{:>14} {:>5.1}%  {:>5} | {}", s, share(*s), l, short);
         }
     }
     code

@@ -846,6 +846,36 @@ impl Program {
                 }
                 let idx = ops.len();
                 ops.push(Op { kind: OpKind::Cmd(cmd), pos });
+                // `>*91`: the command repeated 91 times.
+                if chars.get(i + 1) == Some(&'*') {
+                    let mut j = i + 2;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let digits: String = chars[i + 2..j].iter().collect();
+                    let repeatable = matches!(cmd, Cmd::Inc | Cmd::Dec | Cmd::Left | Cmd::Right | Cmd::Out);
+                    match digits.parse::<usize>() {
+                        Ok(n) if repeatable && (1..=1_000_000).contains(&n) => {
+                            for _ in 1..n {
+                                ops.push(Op { kind: OpKind::Cmd(cmd), pos });
+                            }
+                            prev = c;
+                            col += (j - i) as u32;
+                            i = j;
+                            continue;
+                        }
+                        _ => diags.push(Diag::new(
+                            Severity::Error,
+                            "bad-repeat",
+                            pos,
+                            if repeatable {
+                                format!("`{c}*` needs a count from 1 to 1000000 after it, like `{c}*12`")
+                            } else {
+                                format!("only `+ - < > .` can be repeated with `*N`, not `{c}`")
+                            },
+                        )),
+                    }
+                }
                 match cmd {
                     Cmd::Open => stack.push(idx),
                     Cmd::Close => match stack.pop() {

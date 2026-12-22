@@ -343,3 +343,50 @@ fn strip_notes_dropped_config() {
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "+.");
     assert!(String::from_utf8_lossy(&o.stderr).contains("cells=16"));
 }
+
+#[test]
+fn repeat_counts_expand_to_commands() {
+    let f = temp("rep.bf", "+*65.>*3{p=3}<*2-*2");
+    let o = bfdev(&["run", &f]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "A");
+    let o = bfdev(&["strip", &f]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), format!("{}.>>><<--", "+".repeat(65)));
+    let (v, code) = json(&["check", &temp("rep2.bf", "[*3]>*0")]);
+    assert_eq!(code, 5);
+    assert_eq!(v["diagnostics"][0]["code"], "bad-repeat");
+    assert_eq!(v["diagnostics"][1]["code"], "bad-repeat");
+}
+
+#[test]
+fn mark_with_offset_anchors_an_unknown_pointer() {
+    let f = temp("anchor.bf", "+[>+<-]\n,[>]\n{mark E=p+3}\n>>>{p=E+1}\n");
+    let (v, code) = json(&["check", &f]);
+    assert_eq!(code, 5, "{v}");
+    assert_eq!(v["diagnostics"][0]["code"], "pointer-mismatch");
+}
+
+#[test]
+fn expression_and_range_keys_in_tests() {
+    let t = temp(
+        "keys.bftest.toml",
+        r#"[[case]]
+code = "{layout F: a=1} ,>,"
+marks = { F = 2 }
+tape_at = { "F+1:F+3" = 7 }
+input = "xy"
+expect_read = 2
+expect_at = { "0" = 120, "1" = 121, "F*2-1:F+3" = 7 }
+rest_zero = true
+
+[[case]]
+code = "+>++"
+expect_at = { "0" = 1 }
+rest_zero = true
+"#,
+    );
+    let (v, code) = json(&["test", &t]);
+    assert_eq!(code, 4, "{v}");
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases[0]["ok"], true, "{v}");
+    assert_eq!(cases[1]["failures"][0]["expected"], "@1=0");
+}

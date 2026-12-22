@@ -200,7 +200,7 @@ impl Walker<'_> {
                                     "moving-loop",
                                     self.p.ops[i].pos,
                                     format!(
-                                        "this loop moves right and left but ends {net:+} from where it started each time; if that is intended, put an assertion such as {{p=...}} inside it, otherwise a `<` or `>` is miscounted"
+                                        "this loop moves right and left but ends {net:+} from where it started each time; if that is intended (a walk, or a body that runs at most once), say so with `{{mark W}}` after the `[` and `{{p=W{net:+}}}` before the `]`, otherwise a `<` or `>` is miscounted"
                                     ),
                                 ));
                             }
@@ -290,6 +290,11 @@ impl Walker<'_> {
                         let v = if v == Sp::Unknown { self.fresh(n.clone()) } else { v };
                         if e.is_none() {
                             s = v;
+                        } else if s == Sp::Unknown {
+                            // `{mark E=p+3}` where p is unknown: count p from E from now on.
+                            if let Some(k) = e.as_ref().and_then(ptr_plus_const) {
+                                s = v.add(-k);
+                            }
                         }
                         self.marks.insert(n.clone(), v);
                     }

@@ -34,6 +34,10 @@ their designs are explained in the header comment of each file.
 | [primes](primes/primes.bf) | sieve of Eratosthenes up to 2000, 16-bit | 2268 commands, 31 assertions | integer square root with `{r+L*L=n}`; a walker that jumps p records at a time |
 | [wordsort](wordsort/wordsort.bf) | sorts up to 40 words in dictionary order | 2213 commands, 48 assertions | 119-cell records, every long run checked by `{p=S+120}`-style assertions |
 | [bfi](bfi/bfi.bf) | a Brainf*ck interpreter in Brainf*ck | 1132 commands | code and data on one tape; it can run a copy of itself |
+| [crc32](crc32/crc32.bf) | CRC-32 of the input (bytes 1..255), as zlib computes it | 721 commands, 23 assertions | a 32-bit register as 32 parity cells that slides right instead of shifting |
+| [life](life/life.bf) | Conway's Game of Life on a torus, up to 40x40 | 11190 commands, 80 assertions | a 2D grid with fixed strides written with `>*210`; region tests of each phase |
+| [pi](pi/pi.bf) | the first N ≤ 300 digits of pi (spigot) | 7885 commands, 82 assertions | 6-digit decimal numbers in 91-cell records; `{p%91=50}` alignment checks |
+| [stackvm](stackvm/stackvm.bf) | an interpreter for a small stack language with loops and variables, 16-bit | 9431 commands, 179 assertions | code and data on one tape with a 27-cell frame; a 48-level instruction switch |
 
 ## Adding an example
 
