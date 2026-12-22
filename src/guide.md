@@ -140,10 +140,13 @@ A contract describes one routine. Write it around the code, in the same loop bod
 
 `bfdev prove FILE...` shows each contract holds for every allowed input, that the
 code finishes, and that it touches no cell the contract does not name. With few
-inputs it runs them all; otherwise it uses the z3 SMT solver (install z3
-separately; only proofs need it). Simple loops (clear, move, multiply, `[>]` scans,
-loops that run a few passes) need no invariant; other loops need `{invariant ...}`,
-and loops that move the pointer also need `decreases e`.
+inputs it runs them all; otherwise it uses the z3 SMT solver. Install a recent z3
+yourself with `pip install z3-solver` (any OS) or `brew install z3` (macOS); old
+versions, such as 4.13 from some Linux package managers, prove less.
+
+Simple loops (clear, move, multiply, `[>]` scans, loops that run a few passes) need
+no invariant; other loops need `{invariant ...}`, and loops that move the pointer
+also need `decreases e`.
 
 If a loop has no invariant and the proof does not go through, `bfdev suggest FILE`
 looks for one and prints an invariant with which the contract proves; paste it

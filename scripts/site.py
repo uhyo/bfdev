@@ -499,7 +499,7 @@ footer a{{color:var(--mute)}}
       <p class="kicker">Built for AI agents</p>
       <h2>Nothing waits for a terminal</h2>
       <p>Every command is non-interactive and deterministic. Input is empty unless you give it, output is bounded by step, time and size limits, and every command has <code>--json</code> output where errors carry a line and column.</p>
-      <p>The reference that agents read is plain Markdown in the repository: <a href="https://github.com/uhyo/bfdev/blob/master/README.md">README.md</a> and <a href="https://github.com/uhyo/bfdev/blob/master/examples/README.md">examples/README.md</a>.</p>
+      <p>An agent starts with <code>bfdev guide</code>, a short handbook built into the binary that always matches the installed version. Claude Code can install bfdev as a plugin whose skill does this. The full reference is <a href="https://github.com/uhyo/bfdev/blob/master/README.md">README.md</a>.</p>
       <div class="codes">
         <div><b>0</b><span>finished</span></div>
         <div><b>1</b><span>runtime error</span></div>
@@ -523,17 +523,20 @@ footer a{{color:var(--mute)}}
 
 <section class="band alt" id="start"><div class="wrap">
   <h2>Quick start</h2>
-  <p class="lead">bfdev is a single Rust binary.</p>
+  <p class="lead">bfdev is a single binary for Linux, macOS and Windows.</p>
   <div class="qs">
-    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>build</span><button class="copy" type="button" data-copy="b1">Copy</button></div><pre id="b1">git clone https://github.com/uhyo/bfdev
-cd bfdev
-cargo build --release
-./target/release/bfdev --help</pre></div>
-    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>try it</span><button class="copy" type="button" data-copy="b2">Copy</button></div><pre id="b2">bfdev check examples/hello/hello.bf
+    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>install</span><button class="copy" type="button" data-copy="b1">Copy</button></div><pre id="b1">curl -fsSL https://raw.githubusercontent.com/uhyo/bfdev/master/install.sh | sh
+bfdev guide
+
+# or, with Rust
+cargo install bfdev</pre></div>
+    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>try the examples</span><button class="copy" type="button" data-copy="b2">Copy</button></div><pre id="b2">git clone https://github.com/uhyo/bfdev && cd bfdev
+bfdev check examples/hello/hello.bf
 bfdev run examples/pi/pi.bf -i 50
 bfdev test examples
 bfdev run examples/sum-buggy/sum-buggy.bf -i 34</pre></div>
   </div>
+  <p class="note">On Windows, download the zip from <a href="https://github.com/uhyo/bfdev/releases">Releases</a>. Proofs with the SMT method need a recent z3: <code>pip install z3-solver</code> or <code>brew install z3</code>. Older versions, such as the 4.13 in some Linux package managers, prove less.</p>
 </div></section>
 
 <footer class="band"><div class="wrap">

@@ -27,5 +27,7 @@ built into the binary, so it always matches the installed version.
    0 ok, 1 runtime error, 2 bad command line, 3 limit reached, 4 test failed or
    counterexample, 5 does not parse, 6 not proved.
 
-Proofs with the SMT method need z3 on the PATH. Without it, small contracts still
-prove by running every input.
+Proofs with the SMT method need a recent z3 on the PATH: `pip install z3-solver`
+(any OS) or `brew install z3` (macOS). Old versions, such as 4.13 from some Linux
+package managers, prove less. Without z3, small contracts still prove by running
+every input.
