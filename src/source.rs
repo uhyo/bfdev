@@ -159,6 +159,9 @@ pub enum Expr {
     Prev0(Box<Expr>),
     /// `@(e)`: the value of the cell at position e.
     AtPos(Box<Expr>),
+    /// `if c then a else b` (c counts as true when non-zero). `&&`, `||`, `=>`,
+    /// `!`, `min` and `max` are written with it.
+    Ite(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
 impl Expr {
@@ -169,6 +172,7 @@ impl Expr {
             Expr::Neg(e) => e.constant()?.checked_neg(),
             Expr::Bin(op, a, b) => op.apply(a.constant()?, b.constant()?).ok(),
             Expr::Cmp(op, a, b) => Some(op.apply(a.constant()?, b.constant()?) as i64),
+            Expr::Ite(c, a, b) => if c.constant()? != 0 { a.constant() } else { b.constant() },
             _ => None,
         }
     }
@@ -184,6 +188,11 @@ impl Expr {
                 a.names(out);
                 b.names(out);
             }
+            Expr::Ite(c, a, b) => {
+                c.names(out);
+                a.names(out);
+                b.names(out);
+            }
             _ => {}
         }
     }
@@ -194,6 +203,11 @@ impl Expr {
         match self {
             Expr::Neg(e) | Expr::Old(e) | Expr::Next0(e) | Expr::Prev0(e) | Expr::AtPos(e) => e.walk(f),
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+                a.walk(f);
+                b.walk(f);
+            }
+            Expr::Ite(c, a, b) => {
+                c.walk(f);
                 a.walk(f);
                 b.walk(f);
             }
@@ -222,6 +236,11 @@ impl Expr {
             }
             Expr::Neg(e) | Expr::Next0(e) | Expr::Prev0(e) | Expr::AtPos(e) => e.link_olds(olds),
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+                a.link_olds(olds)?;
+                b.link_olds(olds)
+            }
+            Expr::Ite(c, a, b) => {
+                c.link_olds(olds)?;
                 a.link_olds(olds)?;
                 b.link_olds(olds)
             }
@@ -487,13 +506,15 @@ fn tokenize(s: &str) -> Vec<String> {
     if !cur.is_empty() {
         out.push(cur);
     }
-    const OPS: &str = "+-*/%=<>!";
+    const OPS: &str = "+-*/%=<>!&|";
     let mut merged: Vec<String> = Vec::new();
     for t in out {
         let has_cmp = |x: &str| x.contains(['=', '<', '>']);
         let join = merged.last().is_some_and(|prev: &String| {
             let prev_ends_op = prev.ends_with(|c| OPS.contains(c));
-            let starts_op = t.starts_with(|c| OPS.contains(c));
+            // `!(...)` on its own starts a new condition; `!=` continues one.
+            let starts_not = t.starts_with('!') && !t.starts_with("!=");
+            let starts_op = t.starts_with(|c| OPS.contains(c)) && !starts_not;
             let starts_sign = t.starts_with(['+', '-']);
             prev_ends_op || (starts_op && !(starts_sign && has_cmp(&t) && has_cmp(prev)))
         });
@@ -511,9 +532,9 @@ fn is_ident(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub const RESERVED: [&str; 23] = [
+pub const RESERVED: [&str; 25] = [
     "p", "ptr", "c", "cell", "steps", "out", "read", "last", "mark", "assert", "config", "layout", "nowrap", "wrap", "requires",
-    "ensures", "invariant", "modifies", "decreases", "old", "next0", "prev0", "reads",
+    "ensures", "invariant", "modifies", "decreases", "old", "next0", "prev0", "reads", "min", "max",
 ];
 
 /// One end of a range: a plain address (`F+3`, `-1`, `7`) or a position expression (`p-1`, `next0(F)`).
@@ -702,6 +723,37 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     Ok(Annotated::Assert(AssertParts { kind, conds, marks, modifies, modifies_spans, reads, reads_spans, decreases }))
 }
 
+/// Whether a condition uses `&&`, `||`, `=>` or a leading `!` outside parentheses.
+fn has_logic(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.first() == Some(&b'!') && b.get(1) != Some(&b'=') {
+        return true;
+    }
+    let (mut depth, mut quote) = (0i32, false);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if quote {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'\'' {
+                quote = false;
+            }
+        } else {
+            match c {
+                b'\'' => quote = true,
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'&' | b'|' if depth == 0 && b.get(i + 1) == Some(&c) => return true,
+                b'=' if depth == 0 && b.get(i + 1) == Some(&b'>') => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Find the comparison operator outside parentheses and quotes.
 fn find_cmp(s: &str) -> Result<(usize, usize, CmpOp), String> {
     let b = s.as_bytes();
@@ -744,7 +796,35 @@ fn find_cmp(s: &str) -> Result<(usize, usize, CmpOp), String> {
 
 pub fn parse_cond(s: &str) -> Result<Cond, String> {
     let s = s.trim();
-    let (k, len, op) = find_cmp(s)?;
+    // `a && b`, `a || b`, `a => b`, `!(a)` or a whole formula in parentheses: one
+    // condition that holds when the formula is true.
+    let formula = |s: &str| -> Result<Cond, String> {
+        let chars: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut p = ExprParser { c: chars, i: 0 };
+        let e = p.imp().map_err(|e| format!("`{s}`: {e}"))?;
+        if p.i < p.c.len() {
+            let rest: String = p.c[p.i..].iter().collect();
+            return Err(format!("`{s}`: unexpected `{rest}`"));
+        }
+        Ok(Cond { lhs: Lhs::Expr(e), op: CmpOp::Ne, rhs: Expr::Int(0), text: s.to_string() })
+    };
+    if has_logic(s) {
+        return formula(s);
+    }
+    let (k, len, op) = match find_cmp(s) {
+        Ok(x) => x,
+        Err(e) => {
+            // `(a || b)`: a formula whose comparisons are all inside parentheses.
+            if s.starts_with('(') {
+                if let Ok(c) = formula(s) {
+                    if let Lhs::Expr(Expr::Cmp(..) | Expr::Ite(..)) = c.lhs {
+                        return Ok(c);
+                    }
+                }
+            }
+            return Err(e);
+        }
+    };
     let (l, r) = (s[..k].trim(), s[k + len..].trim());
     if r.starts_with(['=', '<', '>', '!']) {
         return Err(format!("`{s}`: bad operator"));
@@ -771,6 +851,18 @@ pub fn parse_expr(s: &str) -> Result<Expr, String> {
     Ok(e)
 }
 
+/// 1 when `e` is non-zero, else 0 (a comparison or a logic formula already is).
+fn truth(e: Expr) -> Expr {
+    fn is01(e: &Expr) -> bool {
+        match e {
+            Expr::Cmp(..) | Expr::Int(0 | 1) => true,
+            Expr::Ite(_, a, b) => is01(a) && is01(b),
+            _ => false,
+        }
+    }
+    if is01(&e) { e } else { Expr::Cmp(CmpOp::Ne, Box::new(e), Box::new(Expr::Int(0))) }
+}
+
 struct ExprParser {
     c: Vec<char>,
     i: usize,
@@ -781,11 +873,43 @@ impl ExprParser {
         self.c.get(self.i).copied()
     }
 
+    /// `a => b` (right-associative), lowest precedence. Logic values are 1 or 0.
+    fn imp(&mut self) -> Result<Expr, String> {
+        let a = self.or()?;
+        if self.peek() == Some('=') && self.c.get(self.i + 1) == Some(&'>') {
+            self.i += 2;
+            let b = self.imp()?;
+            return Ok(Expr::Ite(Box::new(a), Box::new(truth(b)), Box::new(Expr::Int(1))));
+        }
+        Ok(a)
+    }
+
+    fn or(&mut self) -> Result<Expr, String> {
+        let mut e = self.and()?;
+        while self.peek() == Some('|') && self.c.get(self.i + 1) == Some(&'|') {
+            self.i += 2;
+            let b = self.and()?;
+            e = Expr::Ite(Box::new(e), Box::new(Expr::Int(1)), Box::new(truth(b)));
+        }
+        Ok(e)
+    }
+
+    fn and(&mut self) -> Result<Expr, String> {
+        let mut e = self.cmp()?;
+        while self.peek() == Some('&') && self.c.get(self.i + 1) == Some(&'&') {
+            self.i += 2;
+            let b = self.cmp()?;
+            e = Expr::Ite(Box::new(e), Box::new(truth(b)), Box::new(Expr::Int(0)));
+        }
+        Ok(e)
+    }
+
     /// A sum, optionally compared with another: `(a<b)` is 1 or 0.
     fn cmp(&mut self) -> Result<Expr, String> {
         let a = self.sum()?;
         let two = |p: &Self, c: char| p.c.get(p.i + 1) == Some(&c);
         let op = match self.peek() {
+            Some('=') if two(self, '>') => return Ok(a),
             Some('=') => {
                 self.i += if two(self, '=') { 2 } else { 1 };
                 CmpOp::Eq
@@ -842,6 +966,10 @@ impl ExprParser {
     }
 
     fn unary(&mut self) -> Result<Expr, String> {
+        if self.peek() == Some('!') && self.c.get(self.i + 1) != Some(&'=') {
+            self.i += 1;
+            return Ok(Expr::Cmp(CmpOp::Eq, Box::new(self.unary()?), Box::new(Expr::Int(0))));
+        }
         if self.peek() == Some('-') {
             self.i += 1;
             return Ok(Expr::Neg(Box::new(self.unary()?)));
@@ -882,7 +1010,7 @@ impl ExprParser {
             None => Err("missing value".into()),
             Some('(') => {
                 self.i += 1;
-                let e = self.cmp()?;
+                let e = self.imp()?;
                 if self.peek() != Some(')') {
                     return Err("missing `)`".into());
                 }
@@ -941,6 +1069,22 @@ impl ExprParser {
             Some(c) if c.is_ascii_digit() => self.number().map(Expr::Int),
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let w = self.word();
+                if (w == "min" || w == "max") && self.peek() == Some('(') {
+                    self.i += 1;
+                    let a = self.imp()?;
+                    if self.peek() != Some(',') {
+                        return Err(format!("{w}(a,b) takes two values"));
+                    }
+                    self.i += 1;
+                    let b = self.imp()?;
+                    if self.peek() != Some(')') {
+                        return Err(format!("missing `)` after {w}(..."));
+                    }
+                    self.i += 1;
+                    let op = if w == "min" { CmpOp::Le } else { CmpOp::Ge };
+                    let c = Expr::Cmp(op, Box::new(a.clone()), Box::new(b.clone()));
+                    return Ok(Expr::Ite(Box::new(c), Box::new(a), Box::new(b)));
+                }
                 if (w == "next0" || w == "prev0") && self.peek() == Some('(') {
                     self.i += 1;
                     let e = self.cmp()?;
@@ -1046,6 +1190,11 @@ pub fn qualify_expr(e: &mut Expr, fields: &[(String, Addr)]) -> Result<(), Strin
         Expr::Neg(x) | Expr::Old(x) | Expr::Next0(x) | Expr::Prev0(x) | Expr::AtPos(x) => qualify_expr(x, fields),
         Expr::Pos(a) => qualify_addr(a, fields),
         Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+            qualify_expr(a, fields)?;
+            qualify_expr(b, fields)
+        }
+        Expr::Ite(c, a, b) => {
+            qualify_expr(c, fields)?;
             qualify_expr(a, fields)?;
             qualify_expr(b, fields)
         }

@@ -50,7 +50,7 @@ pub struct Value {
     pub value: i64,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 pub struct Outcome {
     pub line: u32,
     pub col: u32,
@@ -325,6 +325,13 @@ impl<'a> Setup<'a> {
                 }
                 0
             }
+            Expr::Ite(c, a, b) => {
+                let (x, y) = (self.degree(a, olds)?, self.degree(b, olds)?);
+                if self.degree(c, olds)? != 0 || x != y {
+                    return None;
+                }
+                x
+            }
         })
     }
 
@@ -525,25 +532,31 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
         }
         Ok(s) => {
             let mut done = false;
-            // A contract whose loops carry invariants was written for the solver:
-            // try it first, and fall back to running every input.
-            // So was one with contracts inside it, which the solver uses as summaries.
+            // auto: a handful of inputs are quickest to just run. Otherwise the solver
+            // goes first (it is usually far faster), and running every input is the
+            // fallback when it cannot decide. Loop invariants and contracts inside
+            // were written for the solver, so such a contract always tries it first.
             let has_inv = (c.start + 1..c.end).any(|i| {
                 matches!(p.ops[i].kind, OpKind::Assert(a) if matches!(p.annots[a as usize].kind, AnnKind::Invariant | AnnKind::Requires))
             });
-            if opt.method == Method::Auto && has_inv {
+            let small = !has_inv && input_count(&s).is_some_and(|n| n <= SMALL);
+            if opt.method == Method::Auto && !small {
                 smt_any(&s, opt, &mut o);
                 done = o.status != "unknown";
                 if !done {
                     let why = std::mem::take(&mut o.message);
-                    o.at = None;
-                    o.conditions = None;
-                    o.uses.clear();
+                    let (at, conds, uses) = (o.at.take(), o.conditions.take(), std::mem::take(&mut o.uses));
                     if exhaustive(&s, opt, &mut o).is_ok() {
+                        if o.status != "unknown" {
+                            o.message = format!("{} (the solver could not decide it: {why})", o.message);
+                        }
                         done = true;
                     } else {
                         o.method = "smt";
                         o.message = why;
+                        o.at = at;
+                        o.conditions = conds;
+                        o.uses = uses;
                         done = true;
                     }
                 }
@@ -590,17 +603,15 @@ fn group(n: u128) -> String {
 
 // ---------------------------------------------------------------- exhaustive
 
-/// Ok when it ran (o is filled in); Err(number of inputs) when there are too many.
-fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
-    if !s.spans.is_empty() || !s.mod_spans.is_empty() {
-        // The number of cells depends on the input: there is no finite list to try.
-        return Err(u128::MAX);
-    }
-    let p = s.p;
+/// Contracts with at most this many inputs are run input by input before the solver is tried.
+const SMALL: u128 = 4096;
+
+/// The values each frame cell may take, and how many inputs that makes.
+fn domains(s: &Setup) -> (Vec<(i64, i64)>, u128) {
     let max = s.cfg.mask() as i64;
-    let offs: Vec<i64> = s.frame.keys().copied().collect();
-    let doms: Vec<(i64, i64)> = offs
-        .iter()
+    let doms: Vec<(i64, i64)> = s
+        .frame
+        .keys()
         .map(|i| match s.pinned.get(i) {
             Some(&v) => (v, v),
             None => {
@@ -617,6 +628,26 @@ fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
         }
         total = total.saturating_mul((b - a + 1) as u128);
     }
+    (doms, total)
+}
+
+/// How many inputs the exhaustive method would run; None when it cannot list them.
+fn input_count(s: &Setup) -> Option<u128> {
+    if !s.spans.is_empty() || !s.mod_spans.is_empty() {
+        return None;
+    }
+    Some(domains(s).1)
+}
+
+/// Ok when it ran (o is filled in); Err(number of inputs) when there are too many.
+fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
+    if !s.spans.is_empty() || !s.mod_spans.is_empty() {
+        // The number of cells depends on the input: there is no finite list to try.
+        return Err(u128::MAX);
+    }
+    let p = s.p;
+    let offs: Vec<i64> = s.frame.keys().copied().collect();
+    let (doms, total) = domains(s);
     if total > opt.max_cases as u128 {
         return Err(total);
     }
@@ -663,7 +694,7 @@ fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
                 let _ = m.poke(base + off, vals[k] as u32);
             }
             m.place(base);
-            m.marks = Default::default();
+            m.marks.unset_all();
             for (n, off) in &s.preset {
                 m.marks.insert(n.clone(), base + off);
             }
@@ -792,6 +823,13 @@ struct Solver {
     inp: ChildStdin,
     out: BufReader<ChildStdout>,
     log: Option<String>,
+    /// The command, to start a fresh solver for a check the running one gave up on.
+    cmd: String,
+    /// Everything sent outside checks (declarations and definitions).
+    base: String,
+    in_check: bool,
+    /// Try a check the running solver gave up on once more in a fresh one.
+    retry: bool,
 }
 
 enum Answer {
@@ -813,7 +851,7 @@ impl Solver {
             .map_err(|e| format!("cannot start the SMT solver `{cmd}`: {e}. Install z3 (e.g. `apt install z3`, `brew install z3` or `pip install z3-solver`) or pass --solver"))?;
         let inp = child.stdin.take().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        let mut s = Solver { child, inp, out, log: log.then(String::new) };
+        let mut s = Solver { child, inp, out, log: log.then(String::new), cmd: cmd.to_string(), base: String::new(), in_check: false, retry: true };
         s.send("(set-option :produce-models true)")?;
         if let Some(l) = logic {
             s.send(&format!("(set-logic {l})"))?;
@@ -822,6 +860,10 @@ impl Solver {
     }
 
     fn send(&mut self, s: &str) -> Result<(), String> {
+        if !self.in_check {
+            self.base.push_str(s);
+            self.base.push('\n');
+        }
         if let Some(l) = self.log.as_mut() {
             l.push_str(s);
             l.push('\n');
@@ -845,6 +887,80 @@ impl Solver {
 
     /// Is `goal` true whenever all `hyps` are? On a counterexample, the values of `show`.
     fn check(&mut self, hyps: &[String], goal: &str, show: &[String]) -> Result<Answer, String> {
+        let r = self.check_here(hyps, goal, show)?;
+        if let (Answer::Unknown(_), true) = (&r, self.retry) {
+            // A long incremental session can slow the solver down; a fresh one with the
+            // same facts often answers at once.
+            if let Ok(a) = self.check_fresh(hyps, goal, show) {
+                if !matches!(a, Answer::Unknown(_)) {
+                    return Ok(a);
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    /// Run one check in new solver processes. With z3, two configurations race (the
+    /// default and one with E-matching off, which often does better on the array
+    /// method's quantifiers); the first definite answer wins.
+    fn check_fresh(&mut self, hyps: &[String], goal: &str, show: &[String]) -> Result<Answer, String> {
+        let parts: Vec<String> = self.cmd.split_whitespace().map(String::from).collect();
+        if parts.is_empty() {
+            return Err("empty --solver command".into());
+        }
+        let mut script = self.base.clone();
+        for h in hyps {
+            script.push_str(&format!("(assert {h})\n"));
+        }
+        script.push_str(&format!("(assert (not {goal}))\n(check-sat)\n"));
+        if !show.is_empty() {
+            script.push_str(&format!("(get-value ({}))\n", show.join(" ")));
+        }
+        script.push_str("(exit)\n");
+        let mut cmds = vec![parts.clone()];
+        if parts[0].ends_with("z3") {
+            let mut alt = parts.clone();
+            alt.push("smt.ematching=false".into());
+            cmds.push(alt);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut pids = Vec::new();
+        for c in cmds.iter() {
+            let mut child = match Command::new(&c[0]).args(&c[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+                Ok(ch) => ch,
+                Err(e) => return Err(e.to_string()),
+            };
+            pids.push(child.id());
+            let script = script.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                if let Some(mut inp) = child.stdin.take() {
+                    let _ = inp.write_all(script.as_bytes());
+                }
+                let out = child.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+                let _ = tx.send(out);
+            });
+        }
+        drop(tx);
+        let mut answer = Answer::Unknown("the solver gave up (unknown)".into());
+        for text in rx.iter() {
+            let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+            match lines.next() {
+                Some("unsat") => answer = Answer::Valid,
+                Some("sat") => answer = Answer::Counter(if show.is_empty() { Vec::new() } else { parse_values(&lines.collect::<Vec<_>>().join(" ")) }),
+                _ => continue,
+            }
+            break;
+        }
+        // Stop the other configuration if it is still running.
+        for pid in pids {
+            let _ = Command::new("kill").arg(pid.to_string()).stderr(Stdio::null()).status();
+        }
+        Ok(answer)
+    }
+
+    fn check_here(&mut self, hyps: &[String], goal: &str, show: &[String]) -> Result<Answer, String> {
+        self.in_check = true;
         self.send("(push 1)")?;
         for h in hyps {
             self.send(&format!("(assert {h})"))?;
@@ -879,6 +995,7 @@ impl Solver {
             other => return Err(format!("unexpected answer from the SMT solver: {other}")),
         };
         self.send("(pop 1)")?;
+        self.in_check = false;
         Ok(r)
     }
 }
@@ -1000,7 +1117,11 @@ fn smt_any(s: &Setup, opt: &Options, o: &mut Outcome) {
 fn smt(s: &Setup, opt: &Options, o: &mut Outcome) {
     o.method = "smt";
     let sv = match Solver::start(&opt.solver, opt.emit.is_some(), Some("QF_BV")) {
-        Ok(sv) => sv,
+        // When this method gives up, the array method tries next; no retry here.
+        Ok(mut sv) => {
+            sv.retry = false;
+            sv
+        }
         Err(e) => {
             o.message = e;
             return;
@@ -1121,6 +1242,7 @@ fn bound(e: &Expr, max: u128, pos: u128, olds: u128) -> u128 {
             }
         }
         Expr::Cmp(..) => 1,
+        Expr::Ite(_, a, b) => bound(a, max, pos, olds).max(bound(b, max, pos, olds)),
     }
 }
 
@@ -1301,6 +1423,11 @@ impl<'a> Smt<'a> {
                 let (x, y) = (self.term(a, st, at)?, self.term(b, st, at)?);
                 format!("(ite {} {} {})", smt_cmp(*op, &x, &y), bv(1, w), bv(0, w))
             }
+            Expr::Ite(c, a, b) => {
+                let t = self.test(c, st, at)?;
+                let (x, y) = (self.term(a, st, at)?, self.term(b, st, at)?);
+                format!("(ite {t} {x} {y})")
+            }
             Expr::OldRef(k) => match self.olds.last().and_then(|o| o.get(*k as usize)) {
                 Some(t) => t.clone(),
                 None => return Err(unknown("old(...) has no saved value here", at)),
@@ -1361,7 +1488,26 @@ impl<'a> Smt<'a> {
         })
     }
 
+    /// An expression as an SMT boolean: true when it is non-zero.
+    fn test(&mut self, e: &Expr, st: &St, at: Pos) -> Result<String, Stop> {
+        Ok(match e {
+            Expr::Int(v) => (if *v != 0 { "true" } else { "false" }).into(),
+            Expr::Cmp(op, a, b) => {
+                let (x, y) = (self.term(a, st, at)?, self.term(b, st, at)?);
+                smt_cmp(*op, &x, &y)
+            }
+            Expr::Ite(c, a, b) => format!("(ite {} {} {})", self.test(c, st, at)?, self.test(a, st, at)?, self.test(b, st, at)?),
+            _ => {
+                let t = self.term(e, st, at)?;
+                format!("(not (= {t} {}))", bv(0, self.ew))
+            }
+        })
+    }
+
     fn cond(&mut self, c: &Cond, st: &St, at: Pos) -> Result<String, Stop> {
+        if let (Lhs::Expr(e @ Expr::Ite(..)), CmpOp::Ne, Expr::Int(0)) = (&c.lhs, c.op, &c.rhs) {
+            return self.test(e, st, at);
+        }
         let r = self.term(&c.rhs, st, at)?;
         let r = self.def(r, &self.esort())?;
         match &c.lhs {

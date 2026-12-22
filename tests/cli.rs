@@ -641,3 +641,37 @@ fn prove_fixes_from_the_second_dogfooding_round() {
     let (v, code) = json(&["prove", &m]);
     assert_eq!(code, 4, "{v}");
 }
+
+#[test]
+fn logic_operators_in_conditions() {
+    // && || => ! min max, at run time.
+    let f = temp("logic.bf", "{requires mark R @R!=0 @R+1=0 reads @R modifies @R+1:R+2}\n>+<[{invariant p>=R && p<=R+1 p=R=>@R+1=1 p=R+1 => (@R+1=0 && @R!=0) decreases R+1-p}>-]\n{ensures @R+1=0 max(@R,@R+1)=@R min(@R,3)<=3 !(@R+2!=old(@R+2)) (@R=0 || @R+1=0)}\n");
+    let (v, code) = json(&["run", &f, "--tape", "3,0,7"]);
+    assert_eq!(code, 0, "{v}");
+    let (v, code) = json(&["run", &f, "--tape", "0,0,7"]);
+    assert_eq!(code, 1, "{v}");
+    let (v, code) = json(&["check", &f]);
+    assert_eq!(code, 0, "{v}");
+    if have_solver() {
+        let (v, code) = json(&["prove", &f]);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["contracts"][0]["method"], "smt", "{v}");
+        let (v, code) = json(&["prove", &f, "--method", "exhaustive"]);
+        assert_eq!(code, 0, "{v}");
+        let g = temp("logic-bad.bf", "{requires mark R @R+1=0 reads @R modifies @R+1}\n{ensures @R=0 => @R+1=1}\n");
+        let (v, code) = json(&["prove", &g]);
+        assert_eq!(code, 4, "{v}");
+    }
+    // A bad formula is reported.
+    let h = temp("logic-err.bf", "{p=0 &&}\n");
+    let (_, code) = json(&["check", &h]);
+    assert_eq!(code, 5);
+}
+
+#[test]
+fn exhaustive_with_marks_set_outside_the_contract() {
+    // Marks the rest of the program uses must not upset the run of one contract.
+    let f = temp("slot.bf", "{mark W}\n>\n{requires mark C @C+1=0 modifies @C:C+1}\n[{invariant p=C @C+1+@C=old(@C)}->+<]\n{ensures p=C @C=0 @C+1=old(@C)}\n<{p=W}\n");
+    let (v, code) = json(&["prove", &f, "--method", "exhaustive"]);
+    assert_eq!(code, 0, "{v}");
+}
