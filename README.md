@@ -6,9 +6,13 @@ run them, test them, debug them and prove their routines correct from the comman
 ## Quick start
 
 ```sh
-cargo install --git https://github.com/uhyo/bfdev   # needs Rust
-bfdev guide                                         # a short handbook, built in
+curl -fsSL https://raw.githubusercontent.com/uhyo/bfdev/master/install.sh | sh
+bfdev guide        # a short handbook, built in
 ```
+
+The script installs a prebuilt binary for Linux or macOS into `~/.local/bin`. With
+Rust installed, `cargo install bfdev` works too; on Windows, download the zip from
+[Releases](https://github.com/uhyo/bfdev/releases).
 
 `bfdev guide` covers the workflow, the syntax, tests, debugging, proofs and common
 pitfalls in a few pages, and always matches the installed version. A first program:
@@ -702,6 +706,11 @@ reference. Open the file in a browser to preview it. It is written by
 ```sh
 cargo test     # unit tests, CLI tests, and the fast-vs-plain interpreter fuzz test
 ```
+
+To release: set the new version in `Cargo.toml` and `.claude-plugin/plugin.json`,
+merge, and push a tag `v<version>`. `.github/workflows/release.yml` tests, builds the
+binaries for Linux, macOS and Windows, and creates the GitHub release that
+`install.sh` downloads from. Then `cargo publish` puts it on crates.io.
 
 `src/guide.md` is the text of `bfdev guide`, compiled into the binary; keep it in
 step with this README. `skills/bfdev/` and `.claude-plugin/` make the repository a

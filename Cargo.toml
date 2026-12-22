@@ -2,6 +2,14 @@
 name = "bfdev"
 version = "0.1.0"
 edition = "2024"
+description = "A development environment for writing Brainf*ck directly: run, test, debug and prove it from the command line"
+license = "MIT"
+repository = "https://github.com/uhyo/bfdev"
+homepage = "https://uhyo.github.io/bfdev/"
+readme = "README.md"
+keywords = ["brainfuck", "interpreter", "debugger", "verification", "cli"]
+categories = ["command-line-utilities", "development-tools", "compilers"]
+exclude = ["/site", "/scripts", "/bench", "/.github", "/.claude-plugin", "/skills"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
