@@ -774,3 +774,39 @@ fn proofs_are_remembered() {
     assert_eq!(cached(&prove(&f, &["--no-cache"])), [false, false, false]);
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[test]
+fn suggest_finds_invariants_that_prove() {
+    if !have_solver() {
+        eprintln!("skipped: z3 is not installed");
+        return;
+    }
+    // multiply.bf without its invariant.
+    let src = std::fs::read_to_string("examples/contracts/multiply.bf").unwrap();
+    let start = src.find("[{invariant").unwrap() + 1;
+    let end = start + src[start..].find('}').unwrap() + 1;
+    let bare = format!("{}{}", &src[..start], &src[end..]);
+    let f = temp("suggest.bf", &bare);
+    let (v, code) = json(&["prove", &f, "--method", "smt"]);
+    assert_eq!(code, 6, "it needs an invariant: {v}");
+    let (v, code) = json(&["suggest", &f]);
+    assert_eq!(code, 0, "{v}");
+    let loops = v["loops"].as_array().unwrap();
+    assert_eq!(loops.len(), 1, "only the outer loop needs one: {v}");
+    assert_eq!(loops[0]["line"], 9);
+    assert_eq!(loops[0]["status"], "found");
+    let inv = loops[0]["invariant"].as_str().unwrap().to_string();
+    // The file is unchanged, and with the invariant pasted in, the contract proves.
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), bare);
+    let g = temp("suggested.bf", &format!("{}{inv}{}", &bare[..start], &bare[start..]));
+    let (v, code) = json(&["prove", &g, "--method", "smt"]);
+    assert_eq!(code, 0, "{inv}: {v}");
+    // A loop that moves the pointer is not handled yet.
+    let (v, code) = json(&["suggest", "examples/contracts/strings.bf", "--line", "19"]);
+    assert_eq!(code, 6, "{v}");
+    assert_eq!(v["loops"][0]["status"], "skipped");
+    // A file whose contracts all prove has nothing to suggest.
+    let (v, code) = json(&["suggest", "examples/contracts/max.bf"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["loops"].as_array().unwrap().len(), 0);
+}

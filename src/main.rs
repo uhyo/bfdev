@@ -250,6 +250,35 @@ enum Command {
         #[arg(long)]
         overflow: Option<String>,
     },
+    /// Suggest {invariant ...} conditions for loops inside contracts.
+    ///
+    /// Runs sampled inputs to learn how the cells relate each time the loop is
+    /// tested, adds conditions taken from the ensures, keeps those that hold on the
+    /// samples and that the SMT solver can carry from one pass to the next, and
+    /// prints the smallest set with which the contract proves. The file is not
+    /// changed. Loops that move the pointer are not handled yet.
+    Suggest {
+        file: PathBuf,
+        /// Only this line: a contract's {requires} (its loops without an
+        /// invariant), or a loop's `[` (that loop, replacing its invariant).
+        #[arg(long)]
+        line: Option<u32>,
+        /// Seconds to spend on one loop.
+        #[arg(long, default_value_t = 300.0)]
+        timeout: f64,
+        /// SMT solver command [default: $BFDEV_SOLVER or "z3 -in -t:<ms>" from --smt-timeout]
+        #[arg(long)]
+        solver: Option<String>,
+        /// Seconds z3 may spend on one condition.
+        #[arg(long, default_value_t = 10.0)]
+        smt_timeout: f64,
+        /// Cell width in bits: 8, 16 or 32 [default: 8]
+        #[arg(long)]
+        cells: Option<u32>,
+        /// Cell overflow: wrap or error [default: wrap]
+        #[arg(long)]
+        overflow: Option<String>,
+    },
     /// Remove comments, annotations and markers, leaving portable BF.
     Strip {
         file: PathBuf,
@@ -1035,6 +1064,35 @@ fn cmd_strip(file: &PathBuf, keep_lines: bool, keep_markers: bool, json: bool) -
     EXIT_OK
 }
 
+fn cmd_suggest(file: &PathBuf, line: Option<u32>, timeout: f64, opt: prove::Options, sem: &Sem, json: bool) -> i32 {
+    let src = std::fs::read_to_string(file).unwrap_or_else(|e| die(json, 2, &format!("cannot read {}: {e}", file.display())));
+    let p = Program::parse(&file.display().to_string(), &src);
+    require_valid(&p, json);
+    let m = setup(&p, sem, &Io::default(), json);
+    let res = prove::suggest::suggest(&p, &src, &m.cfg, &opt, line, timeout);
+    let found = res.iter().filter(|s| s.status == "found").count();
+    let missed = res.iter().filter(|s| s.status != "found").count();
+    if json {
+        println!("{}", json!({"status": if missed == 0 { "ok" } else { "incomplete" }, "found": found, "not_found": missed, "file": p.name, "loops": res}));
+    } else {
+        if res.is_empty() {
+            println!("{}: nothing to suggest{}: every loop inside a contract has an invariant, or the contract proves without one", p.name, if line.is_some() { " on that line" } else { "" });
+        }
+        for s in &res {
+            let time = if s.millis >= 1000 { format!("{:.1}s", s.millis as f64 / 1000.0) } else { format!("{}ms", s.millis) };
+            println!("{}:{}:{} loop in the contract at line {}", p.name, s.line, s.col, s.contract_line);
+            match &s.invariant {
+                Some(inv) => {
+                    println!("  {inv}");
+                    println!("  {} ({time})", s.message);
+                }
+                None => println!("  {}: {} ({time})", s.status, s.message),
+            }
+        }
+    }
+    if missed == 0 { 0 } else { EXIT_UNPROVED }
+}
+
 fn cmd_prove(files: &[PathBuf], method: &str, line: Option<u32>, mut opt: prove::Options, sem: &Sem, json: bool) -> i32 {
     if files.is_empty() {
         die(json, 2, "give one or more .bf files to prove");
@@ -1136,6 +1194,20 @@ fn main() {
                 cache: !*no_cache,
             };
             cmd_prove(files, method, *line, opt, &sem, j)
+        }
+        Command::Suggest { file, line, timeout, solver, smt_timeout, cells, overflow } => {
+            let sem = Sem { cells: *cells, overflow: overflow.clone(), ..Sem::default() };
+            let opt = prove::Options {
+                method: prove::Method::Smt,
+                max_cases: 1 << 20,
+                max_steps: 1_000_000,
+                solver: solver.clone().or_else(|| std::env::var("BFDEV_SOLVER").ok()).unwrap_or_else(|| format!("z3 -in -t:{}", (*smt_timeout * 1000.0).max(1.0) as u64)),
+                emit: None,
+                timeout: 10.0,
+                quick: None,
+                cache: false,
+            };
+            cmd_suggest(file, *line, *timeout, opt, &sem, j)
         }
         Command::Strip { file, keep_lines, keep_markers } => cmd_strip(file, *keep_lines, *keep_markers, j),
     };
