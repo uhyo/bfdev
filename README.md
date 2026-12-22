@@ -38,7 +38,10 @@ digit.bf:3:1 {requires p=0 n<=9 t=0 modifies n}
 ```
 
 Proofs of larger routines use the [z3](https://github.com/Z3Prover/z3) SMT solver,
-which you install separately; everything else needs only bfdev.
+which you install separately: `pip install z3-solver` (any OS) or `brew install z3`
+(macOS). Use a recent one (see [Proving a contract](#proving-a-contract-for-every-input)).
+Everything else needs only bfdev, and small contracts prove without z3 by running
+every input.
 
 ### For AI agents
 
@@ -453,8 +456,12 @@ default 60), `--solver "CMD"` (default `z3 -in -t:20000`, or `$BFDEV_SOLVER`),
 `--emit-smt DIR` (write the solver scripts), `--no-cache`, `--cells`, `--overflow`. prove does not
 handle `,` inside a contract yet, nor `steps`, `out`, `read` or `last` with `smt`.
 
-Install z3 with `apt install z3`, `brew install z3` or `pip install z3-solver`. Only
-`--method smt` needs it.
+Install z3 with `pip install z3-solver` (any OS) or `brew install z3` (macOS), or
+download a release from [Z3Prover/z3](https://github.com/Z3Prover/z3/releases); bfdev
+runs the `z3` command on the PATH. Only `--method smt` needs it. Use a recent z3: the
+tests are written against z3 5.5, and older versions, such as the 4.13 that
+`apt install z3` gives on some Linux distributions, give up on more conditions, so
+some contracts end as "not proved" instead of proved.
 
 #### Suggesting invariants
 

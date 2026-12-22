@@ -1138,7 +1138,7 @@ impl Solver {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("cannot start the SMT solver `{cmd}`: {e}. Install z3 (e.g. `apt install z3`, `brew install z3` or `pip install z3-solver`) or pass --solver"))?;
+            .map_err(|e| format!("cannot start the SMT solver `{cmd}`: {e}. Install a recent z3 (e.g. `pip install z3-solver` or `brew install z3`) or pass --solver"))?;
         let inp = child.stdin.take().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let mut s = Solver { child, inp, out, log: log.then(String::new), cmd: cmd.to_string(), base: String::new(), in_check: false, retry: true, deadline: None };
