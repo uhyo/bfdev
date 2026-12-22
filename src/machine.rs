@@ -1,6 +1,6 @@
 //! Machine state and semantics shared by the fast and the step interpreter.
 
-use crate::source::{Addr, Annotation, Base, Cond, Expr, Lhs};
+use crate::source::{AnnKind, Addr, Annotation, Base, Cond, Expr, Lhs};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -242,6 +242,39 @@ pub struct Machine {
     pub last_in: i64,
     /// `{layout}` names.
     pub names: FxMap<String, Addr>,
+    /// Open `{requires}` contracts, innermost last.
+    pub frames: Vec<Frame>,
+    /// Set by `bfdev prove`: cells outside this set must not be read by annotations.
+    pub watch: Option<Watch>,
+}
+
+/// What a `{requires}` saved for its `{ensures}`.
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub olds: Vec<i64>,
+    /// Cells that must still hold these values at `{ensures}` (logical index, value).
+    pub keep: Vec<(i64, u32)>,
+}
+
+/// The cells a contract names; reading any other cell is noted in `hit`.
+#[derive(Debug)]
+pub struct Watch {
+    pub lo: i64,
+    pub inside: Vec<bool>,
+    pub hit: std::cell::Cell<Option<i64>>,
+}
+
+impl Watch {
+    pub fn contains(&self, i: i64) -> bool {
+        let k = i - self.lo;
+        k >= 0 && (k as usize) < self.inside.len() && self.inside[k as usize]
+    }
+    #[inline]
+    pub fn note(&self, i: i64) {
+        if !self.contains(i) && self.hit.get().is_none() {
+            self.hit.set(Some(i));
+        }
+    }
 }
 
 impl Machine {
@@ -261,6 +294,8 @@ impl Machine {
             last_mark: None,
             last_in: -1,
             names: FxMap::default(),
+            frames: Vec::new(),
+            watch: None,
         }
     }
 
@@ -459,6 +494,9 @@ impl Machine {
 
     /// Value of the cell at a logical index (0 if never allocated).
     pub fn at(&self, logical: i64) -> u32 {
+        if let Some(w) = &self.watch {
+            w.note(logical);
+        }
         let i = logical + self.org as i64;
         if i < 0 || i >= self.tape.len() as i64 { 0 } else { self.tape[i as usize] }
     }
@@ -499,12 +537,17 @@ impl Machine {
         Ok(match e {
             Expr::Int(v) => *v,
             Expr::Ptr => self.ptr(),
-            Expr::Cell => self.cell() as i64,
+            Expr::Cell => self.at(self.ptr()) as i64,
             Expr::Steps => self.steps as i64,
             Expr::Out => self.out.len() as i64,
             Expr::Read => self.inpos as i64,
             Expr::Last => self.last_in,
             Expr::At(a) => self.at(self.resolve(a)?) as i64,
+            Expr::OldRef(k) => match self.frames.last().and_then(|f| f.olds.get(*k as usize)) {
+                Some(v) => *v,
+                None => return Err("old(...) has no saved value here (its {requires} did not run)".into()),
+            },
+            Expr::Old(_) => return Err("old(...) is only allowed inside a contract".into()),
             Expr::Name(n) => {
                 if let Some(a) = self.names.get(n) {
                     self.at(self.resolve(a)?) as i64
@@ -606,6 +649,61 @@ impl Machine {
 
     /// Check an annotation's conditions (if assertions are on), then record its marks.
     pub fn apply_annotation(&mut self, a: &Annotation) -> Result<(), Fault> {
+        match a.kind {
+            AnnKind::Assert | AnnKind::Invariant => self.check_conds(a)?,
+            AnnKind::Requires => {
+                self.set_marks(a)?;
+                if self.cfg.asserts {
+                    self.check_conds(a)?;
+                    let fail = |note: String, what: &str| Fault::AssertFailed {
+                        annotation: a.text.clone(),
+                        failed: what.to_string(),
+                        actual: None,
+                        note: Some(note),
+                    };
+                    let mut f = Frame::default();
+                    for e in &a.olds {
+                        f.olds.push(self.value(e).map_err(|e| fail(e, "old(...)"))?);
+                    }
+                    if let Some(mods) = &a.modifies {
+                        let mut may: Vec<(i64, i64)> = Vec::new();
+                        for (x, y) in mods {
+                            may.push((self.resolve(x).map_err(|e| fail(e, "modifies"))?, self.resolve(y).map_err(|e| fail(e, "modifies"))?));
+                        }
+                        for (x, y) in &a.keep {
+                            let (x, y) = (self.resolve(x).map_err(|e| fail(e, "modifies"))?, self.resolve(y).map_err(|e| fail(e, "modifies"))?);
+                            for i in x..=y.min(x + 100_000) {
+                                if !may.iter().any(|&(a, b)| a <= i && i <= b) && !f.keep.iter().any(|&(j, _)| j == i) {
+                                    f.keep.push((i, self.at(i)));
+                                }
+                            }
+                        }
+                    }
+                    self.frames.push(f);
+                }
+                return Ok(());
+            }
+            AnnKind::Ensures => {
+                if self.cfg.asserts {
+                    self.check_conds(a)?;
+                    if let Some(f) = self.frames.last() {
+                        if let Some(&(i, v)) = f.keep.iter().find(|&&(i, v)| self.at(i) != v) {
+                            return Err(Fault::AssertFailed {
+                                annotation: a.text.clone(),
+                                failed: "modifies".into(),
+                                actual: Some(self.at(i) as i64),
+                                note: Some(format!("cell @{i} changed from {v} to {}, but the contract does not list it in `modifies`", self.at(i))),
+                            });
+                        }
+                    }
+                    self.frames.pop();
+                }
+            }
+        }
+        self.set_marks(a)
+    }
+
+    fn check_conds(&mut self, a: &Annotation) -> Result<(), Fault> {
         if self.cfg.asserts {
             for c in &a.conds {
                 match self.eval(c) {
@@ -624,6 +722,10 @@ impl Machine {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn set_marks(&mut self, a: &Annotation) -> Result<(), Fault> {
         for (n, e) in &a.marks {
             let v = match e {
                 None => self.ptr(),

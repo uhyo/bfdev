@@ -7,12 +7,15 @@
 ,                                   // @0 = n
 >>++++++++++<<                      // @2 = 10
 // divmod: >n 0 d  becomes  >0 n d-n%d n%d n/d
+// The contract is proved for all 256 values of n by `bfdev prove`.
+{requires p=0 @1=0 @2=10 @3:6=0 modifies @0:4}
 [->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]
-{p=0 @3<10 @1=@4*10+@3 @2+@3=10}     // n = 10*(n/10) + n%10
+{ensures p=0 @0=0 @1=old(@0) @4=old(@0)/10 @3=old(@0)%10 @2=10-@3}
 >>>>                                // p=4: n/10
 >>++++++++++<<                      // @6 = 10
+{requires p=4 @5=0 @6=10 @7:10=0 @4<=25 modifies @4:8}
 [->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]   // divmod n/10 by 10
-{p=4 @7<10 @8<3 @5=@8*10+@7}
+{ensures p=4 @5=old(@4) @8=old(@4)/10 @7=old(@4)%10 @8<3}
 >>>>                                // p=8: hundreds
 [                                   // if hundreds != 0
   >>+<<                             // flag = 1

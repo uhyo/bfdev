@@ -48,6 +48,10 @@ def term(src):
             e = re.sub(r"(error(\[[a-z-]+\])?:?)", r'<span class="er">\1</span>', e, count=1)
         elif line.startswith("ok "):
             e = '<span class="ok">ok</span>' + e[2:]
+        elif line.startswith("  FAILED:"):
+            e = '  <span class="er">FAILED:</span>' + e[9:]
+        elif line.startswith("  proved:"):
+            e = '  <span class="ok">proved:</span>' + e[9:]
         elif line.startswith("=="):
             e = f'<span class="hd">{e}</span>'
         e = re.sub(r"(\[@-?\d+=[^\]]+\])", r'<span class="cur">\1</span>', e)
@@ -106,10 +110,28 @@ output: 0 bytes: \"\""""
 ANNOTATE_TERM = """$ bfdev annotate decimal.bf
     7 p=0   | ,                                   // @0 = n
     8 p=0   | >>++++++++++<<                      // @2 = 10
-   10 p=0..?| [->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]
-   11 p=?..0| {p=0 @3<10 @1=@4*10+@3 @2+@3=10}     // n = 10*(n/10) + n%10
-   12 p=0..4| >>>>                                // p=4: n/10
-   13 p=4   | >>++++++++++<<                      // @6 = 10"""
+   11 p=0   | {requires p=0 @1=0 @2=10 @3:6=0 modifies @0:4}
+   12 p=0..?| [->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]
+   13 p=?..0| {ensures p=0 @0=0 @1=old(@0) @4=old(@0)/10 @3=old(@0)%10 @2=10-@3}
+   14 p=0..4| >>>>                                // p=4: n/10"""
+
+PROVE_SRC = """{layout M: a=0 b=1 prod=2 tmp=3}
+{requires mark M prod=0 tmp=0 modifies a prod}
+[{invariant b=old(b) tmp=0 prod=(old(a)-a)*b%256}
+  >[->+>+<<]          // add b to prod, and copy b to tmp
+  >>[-<<+>>]          // move tmp back to b
+  <<<-                // one pass done
+]
+{ensures p=M a=0 b=old(b) prod=old(a)*old(b)%256 tmp=0}"""
+
+PROVE_TERM = """$ bfdev prove divmod.bf
+divmod.bf:9:1 {requires mark D d>=1 @D+1=0 @D+3:D+6=0 modifies @D:D+4}
+  FAILED: fails for 255 of 65,280 inputs; first: n=1 d=1:
+  touches @D-3, which the contract does not name (add it to the requires, or to modifies) (1.0s)
+  at 10:33: [->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]
+$ bfdev prove multiply.bf
+multiply.bf:8:1 {requires mark M prod=0 tmp=0 modifies a prod}
+  proved: an SMT solver showed all 14 conditions for every input (342ms)"""
 
 TEST_TOML = """# Run one part of factorial.bf on a prepared tape
 [[case]]
@@ -210,7 +232,7 @@ def page():
         for n, w, c, t, a in EXAMPLES
     )
     feats = "\n".join(f"<div><h3>{h}</h3><p>{p}</p></div>" for h, p in FEATURES)
-    total_tests = 374
+    total_tests = 379
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -263,7 +285,7 @@ h3{{font-size:19px;margin:0 0 8px;font-weight:600}}
 .split+.split{{margin-top:clamp(48px,6vw,88px)}}
 .kicker{{color:var(--acc);font-weight:600;margin:0 0 10px;font-size:15px}}
 .text p{{color:var(--mute);margin:0 0 14px;max-width:34em}}
-.loop{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;margin-top:28px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden}}
+.loop{{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;margin-top:28px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden}}
 .loop div{{background:var(--panel);padding:20px}}
 .loop b{{display:block;font:500 15px "Geist Mono",monospace;color:var(--acc);margin-bottom:6px}}
 .loop p{{margin:0;color:var(--mute);font-size:15px}}
@@ -282,7 +304,7 @@ h3{{font-size:19px;margin:0 0 8px;font-weight:600}}
 .ex .bar i{{display:block;height:100%;background:var(--acc);border-radius:5px}}
 .ex .num{{text-align:right;font-family:"Geist Mono",monospace;font-size:14px}}
 .ex .tests{{text-align:right;color:var(--dim);font-size:14px}}
-.codes{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:20px}}
+.codes{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:20px}}
 .codes div{{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--panel)}}
 .codes b{{font:600 22px "Geist Mono",monospace;color:var(--acc);margin-right:8px}}
 .codes span{{color:var(--mute);font-size:15px}}
@@ -292,7 +314,7 @@ h3{{font-size:19px;margin:0 0 8px;font-weight:600}}
 footer{{border-top:1px solid var(--line);color:var(--dim);font-size:15px}}
 footer .wrap{{display:flex;gap:24px;flex-wrap:wrap;justify-content:space-between}}
 footer a{{color:var(--mute)}}
-@media(max-width:980px){{.hero,.split,.qs{{grid-template-columns:minmax(0,1fr)}}.loop{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
+@media(max-width:980px){{.hero,.split,.qs{{grid-template-columns:minmax(0,1fr)}}.loop{{grid-template-columns:repeat(3,minmax(0,1fr))}}}}
 @media(max-width:760px){{.feats,.codes,.stats{{grid-template-columns:minmax(0,1fr)}}.ex li{{grid-template-columns:minmax(0,1fr) 70px;row-gap:4px}}.ex .what{{grid-column:1/-1}}.ex .bar{{grid-column:1/-1;order:3}}.ex .tests{{display:none}}nav .links{{margin-left:0}}}}
 @media(prefers-reduced-motion:reduce){{html{{scroll-behavior:auto}}}}
 </style>
@@ -325,6 +347,7 @@ footer a{{color:var(--mute)}}
     <div><b>bfdev run</b><p>A fast interpreter that stops at the first failed assertion and shows the tape.</p></div>
     <div><b>bfdev test</b><p>Cases for whole programs and for single routines, in TOML next to the code.</p></div>
     <div><b>bfdev debug</b><p>Stop at a line, a comment, a step count or a condition, then look around.</p></div>
+    <div><b>bfdev prove</b><p>Show that a routine's contract holds for every input, not just the ones you tested.</p></div>
   </div>
 </div></section>
 
@@ -363,6 +386,15 @@ footer a{{color:var(--mute)}}
       <h2>Test one routine of the real program</h2>
       <p><code>from</code> and <code>until</code> pick lines of the program by their comments. The case runs just that part, with the program's own layout and settings, on cells you set by name.</p>
       <p>When the routine changes, the test runs the new code. Nothing to copy, nothing to keep in sync.</p>
+    </div>
+  </div>
+  <div class="split">
+    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>multiply.bf</span></div><pre>{bf(PROVE_SRC)}</pre><pre>{term(PROVE_TERM)}</pre></div>
+    <div class="text">
+      <p class="kicker">Proofs</p>
+      <h2>Prove a routine for every input</h2>
+      <p>A contract says what a routine needs and what it gives back. <code>bfdev prove</code> checks it for every input the <code>requires</code> allows, and fails if the routine touches any cell the contract does not name.</p>
+      <p>With 8-bit cells, trying all inputs of a two-cell routine takes about a second and needs nothing more. Here it found that the classic divmod breaks when dividing by 1. For longer loops, an <code>{{invariant}}</code> lets the z3 solver prove the routine at once.</p>
     </div>
   </div>
   <div class="split">
@@ -408,6 +440,7 @@ footer a{{color:var(--mute)}}
         <div><b>3</b><span>limit reached</span></div>
         <div><b>4</b><span>a test failed</span></div>
         <div><b>5</b><span>invalid program</span></div>
+        <div><b>6</b><span>not proved</span></div>
       </div>
     </div>
     <div class="win"><div class="bar3"><i></i><i></i><i></i><span>terminal</span></div><pre>{term(JSON_SAMPLE)}</pre></div>

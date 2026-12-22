@@ -378,6 +378,12 @@ pub fn analyze(p: &Program, start_ptr: i64, allow: &[String]) -> Analysis {
     let prev_cmd = |i: usize| -> Option<usize> { (0..i).rev().find(|&j| matches!(ops[j].kind, OpKind::Cmd(_))) };
     let mut seen_effect = false;
     for i in 0..n {
+        // A {requires} describes cells set before this code runs.
+        if let OpKind::Assert(a) = ops[i].kind {
+            if p.annots[a as usize].kind == crate::source::AnnKind::Requires {
+                seen_effect = true;
+            }
+        }
         let OpKind::Cmd(c) = ops[i].kind else { continue };
         match c {
             Cmd::Open => {

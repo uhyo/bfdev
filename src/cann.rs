@@ -5,7 +5,7 @@
 //! exact error message.
 
 use crate::machine::Machine;
-use crate::source::{Addr, Annotation, Base, BinOp, CmpOp, Expr, Lhs, Program};
+use crate::source::{AnnKind, Addr, Annotation, Base, BinOp, CmpOp, Expr, Lhs, Program};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -48,6 +48,8 @@ pub struct CCond {
 
 #[derive(Clone, Debug)]
 pub struct CAnn {
+    /// Contracts always take the plain evaluator (they save and check `old` values).
+    pub slow: bool,
     pub conds: Vec<CCond>,
     pub marks: Vec<(u32, Option<CExpr>)>,
 }
@@ -104,6 +106,7 @@ impl Ctx<'_> {
             Expr::Neg(x) => CExpr::Neg(Box::new(self.expr(x))),
             Expr::Bin(op, a, b) => CExpr::Bin(*op, Box::new(self.expr(a)), Box::new(self.expr(b))),
             Expr::Cmp(op, a, b) => CExpr::Cmp(*op, Box::new(self.expr(a)), Box::new(self.expr(b))),
+            Expr::Old(_) | Expr::OldRef(_) => CExpr::Slow(e.clone()),
         }
     }
 }
@@ -116,6 +119,7 @@ pub fn compile_all(p: &Program, m: &mut Machine) -> Vec<CAnn> {
     p.annots
         .iter()
         .map(|a: &Annotation| CAnn {
+            slow: matches!(a.kind, AnnKind::Requires | AnnKind::Ensures),
             conds: a
                 .conds
                 .iter()
@@ -179,6 +183,9 @@ fn holds(m: &Machine, c: &CCond) -> Option<bool> {
 /// over (a failed or unevaluable condition or mark); the machine is then unchanged.
 #[inline]
 pub fn apply(m: &mut Machine, a: &CAnn, undo: &mut Vec<(u32, Option<i64>)>) -> bool {
+    if a.slow {
+        return false;
+    }
     if m.cfg.asserts {
         for c in &a.conds {
             if holds(m, c) != Some(true) {

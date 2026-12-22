@@ -18,7 +18,8 @@ their designs are explained in the header comment of each file.
 | --- | --- | --- |
 | [hello](hello/hello.bf) | prints `Hello World!` | `{p=...}` and cell assertions after a setup loop |
 | [rev](rev/rev.bf) | prints its input backwards | a scan loop and re-anchoring with `{p=0}` |
-| [decimal](decimal/decimal.bf) | prints a byte in decimal | the classic divmod, checked with `{@1=@4*10+@3}` |
+| [decimal](decimal/decimal.bf) | prints a byte in decimal | the classic divmod with a contract that `bfdev prove` checks for all 256 inputs |
+| [contracts](contracts/) | divmod, multiply and max as proved routines | `{requires}`/`{ensures}` with `old` and `modifies`; an `{invariant}` for the SMT method (`bfdev prove examples/contracts/*.bf`) |
 | [sum-buggy](sum-buggy/sum-buggy.bf) | adds two digits, with a planted bug | how a failed assertion points at the bug (see the main README) |
 
 ## Larger

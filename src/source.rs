@@ -147,6 +147,10 @@ pub enum Expr {
     Bin(BinOp, Box<Expr>, Box<Expr>),
     /// `(a<b)` inside parentheses: 1 when true, 0 when false
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
+    /// `old(e)`: the value `e` had when the enclosing `{requires}` ran (as parsed).
+    Old(Box<Expr>),
+    /// `old(e)` after linking: index into the contract's saved values.
+    OldRef(u32),
 }
 
 impl Expr {
@@ -166,13 +170,60 @@ impl Expr {
         match self {
             Expr::Name(n) => out.push(n.clone()),
             Expr::At(Addr { base: Base::Name(n), .. }) => out.push(n.clone()),
-            Expr::Neg(e) => e.names(out),
+            Expr::Neg(e) | Expr::Old(e) => e.names(out),
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
                 a.names(out);
                 b.names(out);
             }
             _ => {}
         }
+    }
+
+    /// Visit every sub-expression (pre-order).
+    pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
+        f(self);
+        match self {
+            Expr::Neg(e) | Expr::Old(e) => e.walk(f),
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+                a.walk(f);
+                b.walk(f);
+            }
+            _ => {}
+        }
+    }
+
+    /// Replace `old(e)` by references into `olds`. Returns an error for `old` inside `old`.
+    pub fn link_olds(&mut self, olds: &mut Vec<Expr>) -> Result<(), String> {
+        match self {
+            Expr::Old(e) => {
+                let mut inner = false;
+                e.walk(&mut |x| inner |= matches!(x, Expr::Old(_)));
+                if inner {
+                    return Err("`old(...)` cannot contain another `old(...)`".into());
+                }
+                let k = match olds.iter().position(|o| o == e.as_ref()) {
+                    Some(k) => k,
+                    None => {
+                        olds.push((**e).clone());
+                        olds.len() - 1
+                    }
+                };
+                *self = Expr::OldRef(k as u32);
+                Ok(())
+            }
+            Expr::Neg(e) => e.link_olds(olds),
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+                a.link_olds(olds)?;
+                b.link_olds(olds)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn has_old(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |x| found |= matches!(x, Expr::Old(_) | Expr::OldRef(_)));
+        found
     }
 
     /// `NAME`, `NAME+k`, `k+NAME`, `NAME-k` (k constant) -> (NAME, k).
@@ -233,6 +284,19 @@ pub struct Cond {
     pub text: String,
 }
 
+/// What an annotation is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnKind {
+    /// `{p=3 c=0}`: checked when reached.
+    Assert,
+    /// `{requires ...}`: starts a contract; checked on entry, saves `old(...)` values.
+    Requires,
+    /// `{ensures ...}`: ends the contract opened by the nearest `{requires}`.
+    Ensures,
+    /// `{invariant ...}`: right after `[`; holds each time the loop condition is tested.
+    Invariant,
+}
+
 #[derive(Clone, Debug)]
 pub struct Annotation {
     #[allow(dead_code)]
@@ -241,6 +305,36 @@ pub struct Annotation {
     pub conds: Vec<Cond>,
     /// `{mark F}` or `{mark F=p-3}`: record a position under this name.
     pub marks: Vec<(String, Option<Expr>)>,
+    pub kind: AnnKind,
+    /// `modifies a b @F+3:F+5` (requires/ensures): the cells the contract may change.
+    /// `None` when the contract does not say, and then nothing is checked.
+    pub modifies: Option<Vec<(Addr, Addr)>>,
+    /// `decreases e` (invariant): a value that goes down on every pass.
+    pub decreases: Option<Expr>,
+    /// Requires: the expressions of `old(...)` used before the matching ensures.
+    pub olds: Vec<Expr>,
+    /// Requires: the cells the contract names; those `modifies` does not cover must not
+    /// change (checked at ensures).
+    pub keep: Vec<(Addr, Addr)>,
+    /// Requires/ensures: index of the matching annotation (NONE if unmatched).
+    pub pair: u32,
+}
+
+impl Annotation {
+    pub fn plain(pos: Pos, text: String, conds: Vec<Cond>, marks: Vec<(String, Option<Expr>)>) -> Annotation {
+        Annotation { pos, text, conds, marks, kind: AnnKind::Assert, modifies: None, decreases: None, olds: Vec::new(), keep: Vec::new(), pair: NONE }
+    }
+}
+
+/// A `{requires}` ... `{ensures}` pair.
+#[derive(Clone, Debug)]
+pub struct Contract {
+    /// Op indexes of the two annotations.
+    pub start: usize,
+    pub end: usize,
+    /// Annotation indexes.
+    pub requires: u32,
+    pub ensures: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -281,6 +375,8 @@ pub struct Program {
     /// Innermost enclosing `[` for each op (a `]` belongs to its own loop). u32::MAX = top level.
     pub parent: Vec<u32>,
     pub annots: Vec<Annotation>,
+    /// `{requires}`/`{ensures}` pairs, in source order of their `{requires}`.
+    pub contracts: Vec<Contract>,
     pub pragmas: Vec<(String, String, Pos)>,
     /// `{layout ...}` names: name -> address. A name that two layouts define is
     /// listed once per layout, qualified as `MARK.name`.
@@ -298,8 +394,16 @@ pub struct Program {
 
 pub const NONE: u32 = u32::MAX;
 
+pub struct AssertParts {
+    pub kind: AnnKind,
+    pub conds: Vec<Cond>,
+    pub marks: Vec<(String, Option<Expr>)>,
+    pub modifies: Option<Vec<(Addr, Addr)>>,
+    pub decreases: Option<Expr>,
+}
+
 pub enum Annotated {
-    Assert(Vec<Cond>, Vec<(String, Option<Expr>)>),
+    Assert(AssertParts),
     Config(Vec<(String, String)>),
     Layout(Vec<(String, Addr)>),
     /// `{nowrap}` (true) or `{wrap}` (false).
@@ -376,8 +480,30 @@ fn is_ident(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub const RESERVED: [&str; 14] =
-    ["p", "ptr", "c", "cell", "steps", "out", "read", "last", "mark", "assert", "config", "layout", "nowrap", "wrap"];
+pub const RESERVED: [&str; 20] = [
+    "p", "ptr", "c", "cell", "steps", "out", "read", "last", "mark", "assert", "config", "layout", "nowrap", "wrap", "requires",
+    "ensures", "invariant", "modifies", "decreases", "old",
+];
+
+/// `name`, `@addr` or `@a:b` in a `modifies` list.
+fn parse_cells(tok: &str) -> Result<(Addr, Addr), String> {
+    if let Some(b) = tok.strip_prefix('@') {
+        if let Some((a, c)) = b.split_once(':') {
+            let (a, c) = (parse_addr(a)?, parse_addr(c)?);
+            if a.base == c.base && a.off > c.off {
+                return Err(format!("`{tok}`: range start is after range end"));
+            }
+            return Ok((a, c));
+        }
+        let a = parse_addr(b)?;
+        return Ok((a.clone(), a));
+    }
+    if is_ident(tok) || tok.split_once('.').is_some_and(|(a, b)| is_ident(a) && is_ident(b)) {
+        let a = Addr { base: Base::Name(tok.to_string()), off: 0 };
+        return Ok((a.clone(), a));
+    }
+    Err(format!("`{tok}` in `modifies` is not a cell: use a layout name, @F+3 or a range @F+3:F+5"))
+}
 
 pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     let toks = tokenize(text);
@@ -426,8 +552,37 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     }
     let mut conds = Vec::new();
     let mut marks = Vec::new();
-    let mut i = if toks[0] == "assert" { 1 } else { 0 };
+    let mut modifies: Option<Vec<(Addr, Addr)>> = None;
+    let mut decreases = None;
+    let kind = match toks[0].as_str() {
+        "requires" => AnnKind::Requires,
+        "ensures" => AnnKind::Ensures,
+        "invariant" => AnnKind::Invariant,
+        _ => AnnKind::Assert,
+    };
+    let mut i = if toks[0] == "assert" || kind != AnnKind::Assert { 1 } else { 0 };
     while i < toks.len() {
+        if toks[i] == "modifies" {
+            if !matches!(kind, AnnKind::Requires | AnnKind::Ensures) {
+                return Err("`modifies` belongs in a {requires ...} or {ensures ...}".into());
+            }
+            let list = modifies.get_or_insert_with(Vec::new);
+            i += 1;
+            while i < toks.len() && !toks[i].contains(['=', '<', '>']) && !["mark", "modifies", "decreases"].contains(&toks[i].as_str()) {
+                list.push(parse_cells(&toks[i])?);
+                i += 1;
+            }
+            continue;
+        }
+        if toks[i] == "decreases" {
+            if kind != AnnKind::Invariant {
+                return Err("`decreases` belongs in an {invariant ...}".into());
+            }
+            let t = toks.get(i + 1).ok_or("`decreases` needs a value, e.g. decreases n")?;
+            decreases = Some(parse_expr(t).map_err(|e| format!("`decreases {t}`: {e}"))?);
+            i += 2;
+            continue;
+        }
         if toks[i] == "mark" {
             let t = toks.get(i + 1).ok_or("`mark` needs a name, e.g. {mark F} or {mark F=p-3}")?;
             let (n, e) = match t.split_once('=') {
@@ -444,10 +599,13 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
         conds.push(parse_cond(&toks[i])?);
         i += 1;
     }
-    if conds.is_empty() && marks.is_empty() {
+    if conds.is_empty() && marks.is_empty() && kind == AnnKind::Assert {
         return Err("empty assertion".into());
     }
-    Ok(Annotated::Assert(conds, marks))
+    if kind == AnnKind::Invariant && !marks.is_empty() {
+        return Err("an {invariant} cannot set marks; put {mark ...} before the loop".into());
+    }
+    Ok(Annotated::Assert(AssertParts { kind, conds, marks, modifies, decreases }))
 }
 
 /// Find the comparison operator outside parentheses and quotes.
@@ -686,6 +844,15 @@ impl ExprParser {
             Some(c) if c.is_ascii_digit() => self.number().map(Expr::Int),
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let w = self.word();
+                if w == "old" && self.peek() == Some('(') {
+                    self.i += 1;
+                    let e = self.cmp()?;
+                    if self.peek() != Some(')') {
+                        return Err("missing `)` after old(...".into());
+                    }
+                    self.i += 1;
+                    return Ok(Expr::Old(Box::new(e)));
+                }
                 Ok(match w.as_str() {
                     "p" | "ptr" => Expr::Ptr,
                     "c" | "cell" => Expr::Cell,
@@ -770,7 +937,7 @@ pub fn qualify_expr(e: &mut Expr, fields: &[(String, Addr)]) -> Result<(), Strin
             Ok(())
         }
         Expr::At(a) => qualify_addr(a, fields),
-        Expr::Neg(x) => qualify_expr(x, fields),
+        Expr::Neg(x) | Expr::Old(x) => qualify_expr(x, fields),
         Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
             qualify_expr(a, fields)?;
             qualify_expr(b, fields)
@@ -913,9 +1080,13 @@ impl Program {
                 }
                 let text: String = chars[i + 1..j].iter().collect();
                 match parse_annotation(&text) {
-                    Ok(Annotated::Assert(conds, marks)) => {
+                    Ok(Annotated::Assert(a)) => {
                         let id = annots.len() as u32;
-                        annots.push(Annotation { pos, text: text.trim().to_string(), conds, marks });
+                        let mut ann = Annotation::plain(pos, text.trim().to_string(), a.conds, a.marks);
+                        ann.kind = a.kind;
+                        ann.modifies = a.modifies;
+                        ann.decreases = a.decreases;
+                        annots.push(ann);
                         ops.push(Op { kind: OpKind::Assert(id), pos });
                     }
                     Ok(Annotated::Layout(items)) => {
@@ -1097,10 +1268,28 @@ impl Program {
             for (_, e) in ann.marks.iter_mut().filter_map(|(n, e)| e.as_mut().map(|e| (n, e))) {
                 err = err.or(qualify_expr(e, &fields).err());
             }
+            if let Some(e) = ann.decreases.as_mut() {
+                err = err.or(qualify_expr(e, &fields).err());
+            }
+            for (a, b) in ann.modifies.iter_mut().flatten() {
+                err = err.or(qualify_addr(a, &fields).err()).or(qualify_addr(b, &fields).err());
+                if let Base::Name(n) = &a.base {
+                    // A bare layout name in `modifies` is that cell.
+                    if a.off == 0 && *a == *b {
+                        if let Ok(Some(t)) = lookup_name(n, &fields) {
+                            if !n.contains('.') {
+                                *a = t.clone();
+                                *b = t;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(e) = err {
                 diags.push(Diag::new(Severity::Error, "bad-annotation", ann.pos, e));
             }
         }
+        let contracts = link_contracts(&ops, &parent, &jump, &mut annots, &layout, &mut diags);
         diags.sort_by_key(|d| (d.line, d.col));
         Program {
             name: name.to_string(),
@@ -1109,6 +1298,7 @@ impl Program {
             jump,
             parent,
             annots,
+            contracts,
             pragmas,
             layout,
             fields,
@@ -1280,4 +1470,135 @@ mod tests {
         let p = Program::parse("t", "Hello, world.\n+");
         assert_eq!(p.diags.iter().filter(|d| d.code == "prose-command").count(), 2);
     }
+}
+
+/// Match `{requires}` with `{ensures}`, link `old(...)`, and work out which named
+/// cells a contract may not change.
+fn link_contracts(
+    ops: &[Op],
+    parent: &[u32],
+    jump: &[u32],
+    annots: &mut [Annotation],
+    layout: &[(String, Addr)],
+    diags: &mut Vec<Diag>,
+) -> Vec<Contract> {
+    let mut contracts = Vec::new();
+    let mut stack: Vec<(usize, u32)> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let OpKind::Assert(a) = op.kind else { continue };
+        let kind = annots[a as usize].kind;
+        if kind == AnnKind::Invariant {
+            let ok = i > 0 && matches!(ops[i - 1].kind, OpKind::Cmd(Cmd::Open)) && jump[i - 1] != NONE;
+            if !ok {
+                diags.push(Diag::new(Severity::Error, "bad-annotation", op.pos, "{invariant} must come right after the `[` of its loop"));
+            }
+        }
+        if kind == AnnKind::Requires {
+            stack.push((i, a));
+        }
+        // Link old(...) to the innermost open contract.
+        let uses_old = {
+            let ann = &annots[a as usize];
+            ann.conds.iter().any(|c| c.rhs.has_old() || matches!(&c.lhs, Lhs::Expr(e) if e.has_old()))
+                || ann.marks.iter().any(|(_, e)| e.as_ref().is_some_and(|e| e.has_old()))
+                || ann.decreases.as_ref().is_some_and(|e| e.has_old())
+        };
+        if uses_old {
+            match stack.last() {
+                Some(&(_, r)) if !(kind == AnnKind::Requires && r == a) => {
+                    let mut olds = std::mem::take(&mut annots[r as usize].olds);
+                    let ann = &mut annots[a as usize];
+                    let mut err = None;
+                    for c in ann.conds.iter_mut() {
+                        if let Lhs::Expr(e) = &mut c.lhs {
+                            err = err.or(e.link_olds(&mut olds).err());
+                        }
+                        err = err.or(c.rhs.link_olds(&mut olds).err());
+                    }
+                    for e in ann.marks.iter_mut().filter_map(|(_, e)| e.as_mut()) {
+                        err = err.or(e.link_olds(&mut olds).err());
+                    }
+                    if let Some(e) = ann.decreases.as_mut() {
+                        err = err.or(e.link_olds(&mut olds).err());
+                    }
+                    annots[r as usize].olds = olds;
+                    if let Some(e) = err {
+                        diags.push(Diag::new(Severity::Error, "bad-annotation", op.pos, e));
+                    }
+                }
+                _ => diags.push(Diag::new(
+                    Severity::Error,
+                    "bad-annotation",
+                    op.pos,
+                    "`old(...)` can only be used between a {requires ...} and its {ensures ...}",
+                )),
+            }
+        }
+        if kind == AnnKind::Ensures {
+            match stack.pop() {
+                Some((s, r)) if parent[s] == parent[i] => {
+                    annots[r as usize].pair = a;
+                    annots[a as usize].pair = r;
+                    contracts.push(Contract { start: s, end: i, requires: r, ensures: a });
+                }
+                Some((s, _)) => diags.push(
+                    Diag::new(
+                        Severity::Error,
+                        "unmatched-contract",
+                        op.pos,
+                        "{ensures} must be in the same loop body as its {requires}",
+                    )
+                    .related(ops[s].pos),
+                ),
+                None => diags.push(Diag::new(Severity::Error, "unmatched-contract", op.pos, "{ensures} has no {requires} before it")),
+            }
+        }
+    }
+    for (s, _) in stack {
+        diags.push(Diag::new(Severity::Error, "unmatched-contract", ops[s].pos, "{requires} is never closed by an {ensures}"));
+    }
+    contracts.sort_by_key(|c| c.start);
+    for c in &contracts {
+        let (r, e) = (c.requires as usize, c.ensures as usize);
+        let mods: Option<Vec<(Addr, Addr)>> = match (annots[r].modifies.clone(), annots[e].modifies.clone()) {
+            (None, None) => None,
+            (a, b) => Some(a.into_iter().chain(b).flatten().collect()),
+        };
+        annots[r].modifies = mods.clone();
+        let Some(mods) = mods else { continue };
+        // Every cell the contract names, minus what it may modify, must stay unchanged.
+        let mut named: Vec<(Addr, Addr)> = Vec::new();
+        for ann in [&annots[r], &annots[e]] {
+            for c in &ann.conds {
+                if let Lhs::Range(a, b) = &c.lhs {
+                    named.push((a.clone(), b.clone()));
+                }
+                let mut push = |x: &Expr| match x {
+                    Expr::At(a) => named.push((a.clone(), a.clone())),
+                    Expr::Name(n) => {
+                        if let Some((_, a)) = layout.iter().find(|(m, _)| m == n) {
+                            named.push((a.clone(), a.clone()));
+                        }
+                    }
+                    _ => {}
+                };
+                if let Lhs::Expr(x) = &c.lhs {
+                    x.walk(&mut push);
+                }
+                c.rhs.walk(&mut push);
+            }
+        }
+        // Cells counted from the pointer mean different cells at the two ends; skip them.
+        // Which of them `modifies` covers is decided when the requires runs.
+        named.retain(|(a, _)| a.base != Base::Ptr);
+        let _ = &mods;
+        let mut keep: Vec<(Addr, Addr)> = Vec::new();
+        for n in named {
+            if !keep.contains(&n) {
+                keep.push(n);
+            }
+        }
+        annots[r].keep = keep;
+    }
+    contracts
 }

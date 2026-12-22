@@ -180,7 +180,7 @@ fn layout_names_show_in_dumps_and_conditions() {
 fn break_by_comment_text() {
     let (v, code) = json(&["debug", "examples/decimal/decimal.bf", "-i", "*", "--break", "if hundreds"]);
     assert_eq!(code, 0);
-    assert_eq!(v["stops"][0]["at"]["line"], 17);
+    assert_eq!(v["stops"][0]["at"]["line"], 20);
     let o = bfdev(&["debug", "examples/decimal/decimal.bf", "--break", "no such comment"]);
     assert_eq!(o.status.code(), Some(2));
 }
@@ -438,4 +438,99 @@ fn if_zero_idiom_is_tracked() {
     let (v, code) = json(&["check", &bad]);
     assert_eq!(code, 5);
     assert_eq!(v["diagnostics"][0]["code"], "pointer-mismatch");
+}
+
+fn have_solver() -> bool {
+    Command::new("z3").arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn contracts_are_checked_at_run_time() {
+    // The requires blames the caller ...
+    let (v, code) = json(&["run", "examples/contracts/divmod.bf", "--tape", "5,0,1"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("{requires"), "{v}");
+    // ... the ensures blames the code, with old(...) values saved at the requires.
+    let f = temp("ens.bf", "{requires mark F}[->+<]{ensures p=F @F+1=old(@F)}\n");
+    let (v, code) = json(&["run", &f, "--tape", "3,4"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("@F+1=old(@F)"), "{v}");
+    let (_, code) = json(&["run", &f, "--tape", "3,0"]);
+    assert_eq!(code, 0);
+    // modifies: a named cell outside it must not change.
+    let g = temp("mods.bf", "{layout F: a=0 b=1}{requires mark F b>=0 modifies a}[->+<]{ensures a=0}\n");
+    let (v, code) = json(&["run", &g, "--tape", "3,4"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("not list it in `modifies`"), "{v}");
+}
+
+#[test]
+fn contract_syntax_errors() {
+    for (src, want) in [
+        ("{ensures c=0}", "no {requires}"),
+        ("{requires c=0}+", "never closed"),
+        ("{p=old(c)}", "only be used between"),
+        ("+[-{invariant c>0}]", "right after the `[`"),
+        ("{requires mark F}[{ensures p=F}]", "same loop body"),
+    ] {
+        let f = temp("syn.bf", src);
+        let (v, code) = json(&["check", &f]);
+        assert_eq!(code, 5, "{src}: {v}");
+        assert!(v["diagnostics"][0]["message"].as_str().unwrap().contains(want), "{src}: {v}");
+    }
+}
+
+#[test]
+fn prove_runs_every_input() {
+    let (v, code) = json(&["prove", "examples/contracts/divmod.bf", "examples/decimal/decimal.bf", "--method", "exhaustive"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["proved"], 3);
+    assert_eq!(v["contracts"][0]["method"], "exhaustive");
+    assert_eq!(v["contracts"][0]["cases"], 65024);
+}
+
+#[test]
+fn prove_finds_counterexamples_and_frame_violations() {
+    // The classic divmod with d >= 1 fails for d = 1.
+    let src = std::fs::read_to_string("examples/contracts/divmod.bf").unwrap().replace("d>=2", "d>=1");
+    let f = temp("divmod1.bf", &src);
+    let (v, code) = json(&["prove", &f]);
+    assert_eq!(code, 4, "{v}");
+    let c = &v["contracts"][0];
+    assert_eq!(c["status"], "failed");
+    assert_eq!(c["failing_cases"], 255);
+    let d = c["inputs"].as_array().unwrap().iter().find(|x| x["name"] == "d").unwrap();
+    assert_eq!(d["value"], 1);
+    // Without @D+6 in the requires, the routine reads a cell the contract does not name.
+    let src = std::fs::read_to_string("examples/contracts/divmod.bf").unwrap().replace("@D+3:D+6=0", "@D+3:D+5=0");
+    let g = temp("divmod6.bf", &src);
+    let (v, code) = json(&["prove", &g]);
+    assert_eq!(code, 4, "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("touches @D+6, which the contract does not name"), "{v}");
+}
+
+#[test]
+fn prove_with_smt() {
+    if !have_solver() {
+        eprintln!("skipped: z3 is not installed");
+        return;
+    }
+    let (v, code) = json(&["prove", "examples/contracts/multiply.bf", "examples/contracts/max.bf", "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["contracts"][0]["method"], "smt");
+    // A broken multiply: the restore loop moves one cell too far.
+    let src = std::fs::read_to_string("examples/contracts/multiply.bf").unwrap().replace(">>[-<<+>>]", ">>[-<<<+>>>]");
+    let f = temp("mulbug.bf", &src);
+    let (v, code) = json(&["prove", &f, "--method", "smt"]);
+    assert_eq!(code, 4, "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("may break the invariant"), "{v}");
+    // A loop that is not a known pattern and has no invariant cannot be proved.
+    let g = temp("noinv.bf", "{layout M: a=0 b=1 t=2}{requires mark M t=0 modifies a b t}[->[->+<]<]{ensures p=M a=0}\n");
+    let (v, code) = json(&["prove", &g, "--method", "smt"]);
+    assert_eq!(code, 6, "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("needs an {invariant"), "{v}");
+    // Clear, move and "if" loops need no invariant.
+    let h = temp("if.bf", "{layout F: x=0 y=1}{requires mark F}[>+<[-]]{ensures p=F x=0 y=(old(y)+(old(x)!=0))%256}\n");
+    let (v, code) = json(&["prove", &h, "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
 }
