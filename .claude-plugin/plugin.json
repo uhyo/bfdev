@@ -1,0 +1,9 @@
+{
+  "name": "bfdev",
+  "description": "Write, run, test, debug and prove Brainf*ck programs with the bfdev CLI.",
+  "version": "0.1.0",
+  "author": { "name": "uhyo" },
+  "homepage": "https://uhyo.github.io/bfdev/",
+  "repository": "https://github.com/uhyo/bfdev",
+  "license": "MIT"
+}

@@ -1,9 +1,57 @@
-# bfdev (working name)
+# bfdev
 
 A development environment for writing **serious programs directly in Brainf\*ck**:
 run them, test them, debug them and prove their routines correct from the command line.
 
-It is built to be driven by AI agents as much as by people:
+## Quick start
+
+```sh
+cargo install --git https://github.com/uhyo/bfdev   # needs Rust
+bfdev guide                                         # a short handbook, built in
+```
+
+`bfdev guide` covers the workflow, the syntax, tests, debugging, proofs and common
+pitfalls in a few pages, and always matches the installed version. A first program:
+
+```bf
+// digit.bf: n becomes the character '0'+n
+{layout n=0 t=1}
+{requires p=0 n<=9 t=0 modifies n}
+>++++++[-<++++++++>]<     // n += 48
+{ensures p=0 n=old(n)+48 t=0}
+.
+```
+
+```console
+$ bfdev check digit.bf
+digit.bf: 0 error(s), 0 warning(s); 22 commands, 1 loops (max depth 1), 2 assertions
+$ bfdev run digit.bf --tape 7
+7
+$ bfdev prove digit.bf
+digit.bf:3:1 {requires p=0 n<=9 t=0 modifies n}
+  proved: ran all 10 inputs that satisfy the requires (0ms)
+1 contract(s): 1 proved, 0 failed, 0 not proved
+```
+
+Proofs of larger routines use the [z3](https://github.com/Z3Prover/z3) SMT solver,
+which you install separately; everything else needs only bfdev.
+
+### For AI agents
+
+Agents should run `bfdev guide` before writing a program, rather than read this
+README, which is the full reference.
+
+- **Claude Code:** install the plugin, which adds a `bfdev` skill:
+  `/plugin install bfdev --marketplace uhyo/bfdev`
+  (on older versions, `/plugin marketplace add uhyo/bfdev` and then
+  `/plugin install bfdev@bfdev`). You can also copy
+  [`skills/bfdev/`](skills/bfdev/SKILL.md) into `~/.claude/skills/`.
+- **Other agents:** add a line like this to `AGENTS.md` or the agent's instructions:
+  "Write Brainf*ck with the bfdev CLI. Run `bfdev guide` before you start."
+
+## What it offers
+
+bfdev is built to be driven by AI agents as much as by people:
 
 - every command is **non-interactive and deterministic** (input never comes from a
   terminal unless you ask for `--stdin`, and the default input is empty),
@@ -23,7 +71,7 @@ not hold it prints an input that breaks it. The examples carry 147 contracts, al
 proved, among them a bubble sort proved to return its input sorted. See
 [Contracts and proofs](#contracts-and-proofs).
 
-## Build
+## Building from source
 
 ```sh
 cargo build --release
@@ -654,3 +702,7 @@ reference. Open the file in a browser to preview it. It is written by
 ```sh
 cargo test     # unit tests, CLI tests, and the fast-vs-plain interpreter fuzz test
 ```
+
+`src/guide.md` is the text of `bfdev guide`, compiled into the binary; keep it in
+step with this README. `skills/bfdev/` and `.claude-plugin/` make the repository a
+Claude Code plugin; `claude plugin validate .` checks them.

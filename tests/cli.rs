@@ -812,3 +812,48 @@ fn suggest_finds_invariants_that_prove() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["loops"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn guide_prints_the_handbook_and_its_sections() {
+    let o = bfdev(&["guide"]);
+    assert_eq!(o.status.code(), Some(0));
+    let all = String::from_utf8_lossy(&o.stdout).to_string();
+    for topic in ["workflow", "syntax", "assertions", "tests", "debug", "prove", "pitfalls", "example"] {
+        let o = bfdev(&["guide", topic]);
+        assert_eq!(o.status.code(), Some(0), "{topic}");
+        let part = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(part.starts_with("## "), "{topic}: {part}");
+        assert!(all.contains(part.trim_end()), "{topic}");
+    }
+    let o = bfdev(&["guide", "nope"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("topics: workflow"));
+    let (v, code) = json(&["guide", "Prove"]);
+    assert_eq!(code, 0);
+    assert!(v["text"].as_str().unwrap().contains("bfdev suggest"));
+}
+
+#[test]
+fn guide_examples_check_and_prove() {
+    // Every ```bf block in the guide parses, and its contracts prove.
+    let guide = std::fs::read_to_string("src/guide.md").unwrap();
+    let blocks: Vec<&str> = guide.split("```bf\n").skip(1).map(|b| b.split("```").next().unwrap()).collect();
+    assert!(blocks.len() >= 2);
+    for (i, b) in blocks.iter().enumerate() {
+        let f = temp(&format!("guide{i}.bf"), b);
+        let o = bfdev(&["check", &f]);
+        assert_eq!(o.status.code(), Some(0), "block {i}: {}", String::from_utf8_lossy(&o.stdout));
+        if b.contains("{requires") && (have_solver() || !b.contains("{invariant")) {
+            let o = bfdev(&["prove", &f]);
+            assert_eq!(o.status.code(), Some(0), "block {i}: {}", String::from_utf8_lossy(&o.stdout));
+        }
+    }
+}
+
+#[test]
+fn plugin_version_matches_the_crate() {
+    let plugin: Value = serde_json::from_str(&std::fs::read_to_string(".claude-plugin/plugin.json").unwrap()).unwrap();
+    assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
+    let skill = std::fs::read_to_string("skills/bfdev/SKILL.md").unwrap();
+    assert!(skill.starts_with("---\nname: bfdev\n"));
+}

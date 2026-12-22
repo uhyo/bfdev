@@ -32,6 +32,8 @@ const EXIT_UNPROVED: i32 = 6;
 /// Exit codes: 0 ok, 1 runtime error, 2 usage error, 3 limit reached
 /// (steps/timeout/output), 4 test or proof failure, 5 invalid program,
 /// 6 a contract could not be proved either way.
+///
+/// New here? `bfdev guide` prints a short handbook for writing programs.
 #[derive(Parser)]
 #[command(name = "bfdev", version)]
 struct Cli {
@@ -256,7 +258,7 @@ enum Command {
     /// tested, adds conditions taken from the ensures, keeps those that hold on the
     /// samples and that the SMT solver can carry from one pass to the next, and
     /// prints the smallest set with which the contract proves. The file is not
-    /// changed. Loops that move the pointer are not handled yet.
+    /// changed.
     Suggest {
         file: PathBuf,
         /// Only this line: a contract's {requires} (its loops without an
@@ -278,6 +280,14 @@ enum Command {
         /// Cell overflow: wrap or error [default: wrap]
         #[arg(long)]
         overflow: Option<String>,
+    },
+    /// Print a short handbook for writing programs with bfdev.
+    ///
+    /// Without a topic, the whole guide: workflow, syntax, assertions, tests,
+    /// debugging, proofs, pitfalls and an example. It matches this version of bfdev.
+    Guide {
+        /// One section: workflow, syntax, assertions, tests, debug, prove, pitfalls or example.
+        topic: Option<String>,
     },
     /// Remove comments, annotations and markers, leaving portable BF.
     Strip {
@@ -1163,6 +1173,50 @@ fn cmd_prove(files: &[PathBuf], method: &str, line: Option<u32>, mut opt: prove:
     code
 }
 
+const GUIDE: &str = include_str!("guide.md");
+
+/// The guide's sections: (topic, text). The topic is the heading's first word, lowercased.
+fn guide_sections() -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    let mut start: Option<(String, usize)> = None;
+    let mut pos = 0;
+    for line in GUIDE.split_inclusive('\n') {
+        if let Some(h) = line.strip_prefix("## ") {
+            if let Some((t, s)) = start.take() {
+                out.push((t, GUIDE[s..pos].trim_end()));
+            }
+            start = Some((h.split_whitespace().next().unwrap_or("").to_lowercase(), pos));
+        }
+        pos += line.len();
+    }
+    if let Some((t, s)) = start {
+        out.push((t, GUIDE[s..].trim_end()));
+    }
+    out
+}
+
+fn cmd_guide(topic: Option<&str>, j: bool) -> i32 {
+    let text = match topic {
+        None => GUIDE.trim_end(),
+        Some(t) => {
+            let sections = guide_sections();
+            match sections.iter().find(|(name, _)| name.eq_ignore_ascii_case(t)) {
+                Some((_, text)) => *text,
+                None => {
+                    let names: Vec<&str> = sections.iter().map(|(n, _)| n.as_str()).collect();
+                    die(j, 2, &format!("no guide topic `{t}`; topics: {}", names.join(", ")))
+                }
+            }
+        }
+    };
+    if j {
+        println!("{}", json!({"status": "ok", "topic": topic, "text": text}));
+    } else {
+        println!("{text}");
+    }
+    0
+}
+
 fn main() {
     // Exit quietly when stdout is closed early (e.g. `bfdev annotate x.bf | head`).
     #[cfg(unix)]
@@ -1209,6 +1263,7 @@ fn main() {
             };
             cmd_suggest(file, *line, *timeout, opt, &sem, j)
         }
+        Command::Guide { topic } => cmd_guide(topic.as_deref(), j),
         Command::Strip { file, keep_lines, keep_markers } => cmd_strip(file, *keep_lines, *keep_markers, j),
     };
     exit(code)
