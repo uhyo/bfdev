@@ -569,7 +569,14 @@ fn cmd_debug(
             bps.entry(i).or_default().push(b.clone());
         }
     }
-    let conds: Vec<Cond> = when.iter().map(|w| parse_cond(w).unwrap_or_else(|e| die(json, 2, &e))).collect();
+    let conds: Vec<Cond> = when
+        .iter()
+        .map(|w| {
+            let mut c = parse_cond(w).unwrap_or_else(|e| die(json, 2, &e));
+            p.qualify_cond(&mut c).unwrap_or_else(|e| die(json, 2, &e));
+            c
+        })
+        .collect();
     let markers = !no_markers;
     let stops = stops.max(1);
     let mut snaps = Vec::new();

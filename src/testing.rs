@@ -287,7 +287,7 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
             continue;
         }
         if let Some(cells) = &case.tape_at {
-            if let Err(e) = set_cells(&mut m, cells) {
+            if let Err(e) = set_cells(&mut m, &full.fields, cells) {
                 results.push(err(&name, format!("tape_at: {e}")));
                 continue;
             }
@@ -346,7 +346,7 @@ pub fn run_file(path: &Path, filter: Option<&str>) -> Vec<CaseResult> {
             let mut bad = Vec::new();
             let mut listed = HashSet::new();
             for (k, want) in exp {
-                match cell_addrs(&m, k) {
+                match cell_addrs(&m, &full.fields, k) {
                     Ok(is) => {
                         for i in is {
                             listed.insert(i);
@@ -445,11 +445,12 @@ fn region(src: &str, from: Option<&Locator>, until: Option<&Locator>) -> Result<
 
 /// Cells named by a `tape_at` / `expect_at` key: `5`, `@F+3`, `F+13*2+1`, a layout name,
 /// or a range `A:B` of any of these. In a key, a mark or layout name stands for its address.
-fn cell_addrs(m: &Machine, key: &str) -> Result<Vec<i64>, String> {
+fn cell_addrs(m: &Machine, fields: &[(String, crate::source::Addr)], key: &str) -> Result<Vec<i64>, String> {
     let one = |t: &str| -> Result<i64, String> {
         let t = t.trim();
         let t = t.strip_prefix('@').unwrap_or(t);
-        let e = crate::source::parse_expr(t)?;
+        let mut e = crate::source::parse_expr(t)?;
+        crate::source::qualify_expr(&mut e, fields)?;
         addr_of(m, &e)
     };
     match key.split_once(':') {
@@ -477,12 +478,12 @@ fn addr_of(m: &Machine, e: &crate::source::Expr) -> Result<i64, String> {
     })
 }
 
-fn set_cells(m: &mut Machine, cells: &BTreeMap<String, u32>) -> Result<(), String> {
+fn set_cells(m: &mut Machine, fields: &[(String, crate::source::Addr)], cells: &BTreeMap<String, u32>) -> Result<(), String> {
     for (k, v) in cells {
         if *v > m.max {
             return Err(format!("{k}={v} does not fit in {} bits", m.cfg.cells));
         }
-        for i in cell_addrs(m, k)? {
+        for i in cell_addrs(m, fields, k)? {
             m.poke(i, *v).map_err(|e| format!("{k}: {e}"))?;
         }
     }
