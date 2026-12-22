@@ -894,30 +894,50 @@ impl Drop for Solver {
 
 /// Values from `((a #x05) (b (_ bv7 8)) (c #b0101))`, in order.
 fn parse_values(text: &str) -> Vec<i128> {
+    // The answer is `((term value) (term value) ...)`. Terms can hold literals too
+    // (`(select T (bvadd p (_ bv1 28)))`), so only the second item of each pair counts.
     let toks: Vec<String> = text.replace('(', " ( ").replace(')', " ) ").split_whitespace().map(String::from).collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut depth = 0;
-    while i < toks.len() {
-        let t = &toks[i];
-        if t == "(" {
-            depth += 1;
-            if toks.get(i + 1).map(String::as_str) == Some("_") && depth >= 3 {
-                if let Some(v) = toks.get(i + 2).and_then(|b| b.strip_prefix("bv")).and_then(|d| d.parse::<i128>().ok()) {
-                    out.push(v);
-                }
-                i += 5;
-                depth -= 1;
-                continue;
-            }
-        } else if t == ")" {
-            depth -= 1;
-        } else if let Some(h) = t.strip_prefix("#x") {
-            out.push(i128::from_str_radix(h, 16).unwrap_or(0));
-        } else if let Some(b) = t.strip_prefix("#b") {
-            out.push(i128::from_str_radix(b, 2).unwrap_or(0));
+    // Skip one s-expression starting at i; returns the index after it.
+    fn skip(toks: &[String], mut i: usize) -> usize {
+        if toks.get(i).map(String::as_str) != Some("(") {
+            return i + 1;
         }
-        i += 1;
+        let mut depth = 0;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        i
+    }
+    fn literal(toks: &[String], i: usize) -> Option<i128> {
+        let t = toks.get(i)?;
+        if let Some(h) = t.strip_prefix("#x") {
+            return i128::from_str_radix(h, 16).ok();
+        }
+        if let Some(b) = t.strip_prefix("#b") {
+            return i128::from_str_radix(b, 2).ok();
+        }
+        if t == "(" && toks.get(i + 1).map(String::as_str) == Some("_") {
+            return toks.get(i + 2)?.strip_prefix("bv")?.parse::<i128>().ok();
+        }
+        None
+    }
+    let mut out = Vec::new();
+    let Some(mut i) = toks.iter().position(|t| t == "(") else { return out };
+    i += 1;
+    while i < toks.len() && toks[i] == "(" {
+        let v = skip(&toks, i + 1); // past the term
+        out.push(literal(&toks, v).unwrap_or(0));
+        i = skip(&toks, i);
     }
     out
 }
@@ -1817,7 +1837,10 @@ impl<'a> Smt<'a> {
         self.exec(i + 1, j, &mut sb)?;
         let cb = sb.cells.get(&sb.ptr).cloned().unwrap_or_else(|| z.clone());
         let once = self.sv.check(&self.hyps, &format!("(= {cb} {z})"), &[]).map_err(|e| self.io(e))?;
+        // Facts the body added (an inner contract's ensures, say) hold when the loop ran.
+        let added: Vec<String> = self.hyps[saved.len() + 1..].iter().map(|h| format!("(=> {taken} {h})")).collect();
         self.hyps = saved;
+        self.hyps.extend(added);
         if !matches!(once, Answer::Valid) {
             return Err(unknown(
                 format!(

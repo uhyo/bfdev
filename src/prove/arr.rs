@@ -794,7 +794,10 @@ impl<'a> Arr<'a> {
         }
         let x = self.pos(&sb.ptr);
         let once = self.sv.check(&self.hyps, &format!("(= (select {} {x}) {z})", sb.tape), &[]).map_err(|e| self.io(e))?;
+        // Facts the body added (an inner contract's ensures, say) hold when the loop ran.
+        let added: Vec<String> = self.hyps[saved.len() + 1..].iter().map(|h| format!("(=> {taken} {h})")).collect();
         self.hyps = saved;
+        self.hyps.extend(added);
         if !matches!(once, Answer::Valid) {
             return Err(unknown(
                 format!("the loop at {}:{} needs an {{invariant ...}} right after its `[`: prove cannot tell how many times it runs", pos.line, pos.col),
@@ -823,7 +826,29 @@ impl<'a> Arr<'a> {
                     self.wr(&mut h, &p, v)?;
                 }
             }
-            _ => {
+            Some((w, d)) => {
+                // Each pass starts d cells after the last one and writes at w relative
+                // to its start, so only cells between the first pass's and the last
+                // pass's writes can change; the rest keep their values.
+                let (a, es, d) = (self.asort(), self.esort(), *d);
+                let pb = self.fresh("P", &es)?;
+                let entry = self.pos(&st.ptr);
+                self.hyps.push(if d > 0 { self.le(&entry, &pb) } else { self.le(&pb, &entry) });
+                if let (Some(lo), Some(hi)) = (w.iter().next(), w.iter().next_back()) {
+                    let (first, last) = if d > 0 {
+                        (format!("(bvadd {entry} {})", self.e(*lo)), format!("(bvadd {pb} {})", self.e(hi - d)))
+                    } else {
+                        (format!("(bvadd {pb} {})", self.e(lo - d)), format!("(bvadd {entry} {})", self.e(*hi)))
+                    };
+                    let fresh = self.fresh("H", &a)?;
+                    let i = self.qvar();
+                    let inm = self.in_mods(&i);
+                    let range = format!("(and {} {})", self.le(&first, &i), self.le(&i, &last));
+                    h.tape = self.def(format!("(lambda (({i} {es})) (ite (and {inm} {range}) (select {fresh} {i}) (select {} {i})))", st.tape), &a)?;
+                }
+                h.ptr = Pt { base: pb, off: 0 };
+            }
+            None => {
                 let a = self.asort();
                 let es = self.esort();
                 let fresh = self.fresh("H", &a)?;

@@ -267,16 +267,17 @@ array and the pointer an unknown position.
 ```bf
 // Clear a zero-terminated string at S.
 {requires mark S modifies @S:next0(S)}
-[{invariant p>=S p<=old(next0(S)) @S:p-1=0 @p:old(next0(S))-1!=0 @(old(next0(S)))=0 decreases old(next0(S))-p}
+[{invariant p>=S p<=old(next0(S)) @S:p-1=0 decreases old(next0(S))-p}
   [-]>
 ]
 {ensures p=old(next0(S)) @S:p-1=0}
 ```
 
-The invariant says that before each pass everything from S up to the pointer is 0,
-the rest of the string is still non-zero, and the terminator is still 0. Leave out
-the last part and prove reports that one pass may break `p<=old(next0(S))`: without
-it, nothing stops the loop from clearing the terminator and running on.
+The invariant says that before each pass the pointer is inside the string and
+everything from S up to it is 0. It need not say that the rest of the string is
+untouched: each pass writes only the cell it starts on, so prove knows that the cells
+from the pointer on still hold their old values, terminator included. Change the
+body to `[-]>>` and prove reports that one pass may break `p<=old(next0(S))`.
 
 A range whose length depends on the input, like `@S:next0(S)`, cannot be tried
 input by input, so such contracts use only `smt`. The array method's conditions are
