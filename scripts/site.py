@@ -232,7 +232,7 @@ def page():
         for n, w, c, t, a in EXAMPLES
     )
     feats = "\n".join(f"<div><h3>{h}</h3><p>{p}</p></div>" for h, p in FEATURES)
-    total_tests = 379
+    total_tests = 380
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>

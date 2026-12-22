@@ -534,3 +534,27 @@ fn prove_with_smt() {
     let (v, code) = json(&["prove", &h, "--method", "smt"]);
     assert_eq!(code, 0, "{v}");
 }
+
+#[test]
+fn inner_contracts_are_summaries() {
+    if !have_solver() {
+        eprintln!("skipped: z3 is not installed");
+        return;
+    }
+    // The outer contract is proved by the solver using the two divmod contracts,
+    // which are proved by running every input (their loops move the pointer).
+    let (v, code) = json(&["prove", "examples/contracts/digits.bf", "--line", "9"]);
+    assert_eq!(code, 0, "{v}");
+    let c = v["contracts"].as_array().unwrap();
+    assert_eq!(c.len(), 3, "the inner contracts are proved too: {v}");
+    assert_eq!(c[0]["method"], "smt");
+    assert_eq!(c[0]["uses"].as_array().unwrap().len(), 2);
+    assert_eq!(c[1]["method"], "exhaustive");
+    // If an inner contract is wrong, the outer proof does not count.
+    let src = std::fs::read_to_string("examples/contracts/digits.bf").unwrap().replace("@D+8=old(@D+4)/10 ", "@D+8=old(@D+4)/10+1 ");
+    let f = temp("digits-bad.bf", &src);
+    let (v, code) = json(&["prove", &f]);
+    assert_eq!(code, 4, "{v}");
+    assert_ne!(v["contracts"][0]["status"], "proved", "{v}");
+    assert_eq!(v["contracts"][2]["status"], "failed", "{v}");
+}

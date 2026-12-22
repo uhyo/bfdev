@@ -221,8 +221,9 @@ There are two methods. `--method auto` (the default) picks one per contract.
 | `exhaustive` | Runs the code once for every value of the cells the contract names, keeping the inputs the `requires` allows. With 8-bit cells this is a complete proof, termination included, for routines with two or three free cells. A cell fixed with `x=0` in the `requires` counts as one value; `x<=25` narrows it. | Any code, including loops that move the pointer. Needs no invariants. |
 | `smt` | Runs the code symbolically and asks an SMT solver (z3) to show every condition for all values at once. | Routines with many input cells, or loops that run a long time. Needs an `{invariant}` on loops that are not simple. |
 
-`auto` uses `smt` first when the contract's loops have invariants, and otherwise
-`exhaustive` when the inputs fit in `--max-cases` (default 1,048,576).
+`auto` uses `smt` first when the contract's loops have invariants or it has contracts
+inside it, and otherwise `exhaustive` when the inputs fit in `--max-cases` (default
+1,048,576). If `smt` cannot decide, `auto` falls back to `exhaustive`.
 
 With `smt`, each loop is handled in one of three ways:
 
@@ -243,9 +244,49 @@ With `smt`, each loop is handled in one of three ways:
 ```
 
 The `smt` method cannot follow loops that move the pointer, such as the scans inside
-divmod; use `exhaustive` for those. A failure shows a counterexample: the inputs, and
+divmod; use `exhaustive` for those, or give that code a contract of its own (below). A failure shows a counterexample: the inputs, and
 for a loop the cells at the start of the pass that breaks the invariant. A failed
 invariant may mean the code is wrong, or that the invariant says too little.
+
+#### Contracts inside contracts
+
+A contract inside another one is proved on its own, and the outer proof with `smt`
+uses it in place of its code: the inner `requires` must hold where it starts, and
+afterwards the outer proof knows only what the inner `ensures` says about the cells it
+may change (its `modifies`, or every cell it names). So each part can use the method
+that suits it: below, the divmods are proved by running all their inputs, and the
+outer contract by the solver.
+
+```bf
+{layout D: n=0 ones=3 tens=7 hundreds=8}
+{requires mark D @D+1:D+10=0 modifies @D:D+10}
+>>++++++++++<<
+{requires p=D @D+1=0 @D+2=10 @D+3:D+6=0 modifies @D:D+4}
+[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]   // divmod n by 10
+{ensures p=D @D=0 @D+1=old(@D) @D+4=old(@D)/10 @D+3=old(@D)%10 @D+2=10-@D+3}
+...
+{ensures p=D ones=old(n)%10 tens=old(n)/10%10 hundreds=old(n)/100}
+```
+
+```
+$ bfdev prove examples/contracts/digits.bf
+digits.bf:9:1 {requires mark D @D+1:D+10=0 modifies @D:D+10}
+  proved: an SMT solver showed all 21 conditions for every input, using the contracts at 11:1, 15:1 for the code they cover (37ms)
+digits.bf:11:1 {requires p=D @D+1=0 @D+2=10 @D+3:D+6=0 modifies @D:D+4}
+  proved: ran all 256 inputs that satisfy the requires (7ms)
+digits.bf:15:1 {requires p=D+4 @D+5=0 @D+6=10 @D+7:D+10=0 @D+4<=25 modifies @D+4:D+8}
+  proved: ran all 26 inputs that satisfy the requires (0ms)
+3 contract(s): 3 proved, 0 failed, 0 not proved
+```
+
+- An inner contract's `ensures` must say where the pointer ends (`p=D`), so the outer
+  proof knows where to go on.
+- `p=D` in a `requires` also tells prove where a mark set before the contract is, so
+  the inner contract can be proved on its own with the outer contract's names.
+- An outer proof counts only if the inner contracts it used are proved too. With
+  `--line N`, prove also proves the contracts that one uses; if one is not proved, the
+  outer one is reported as not proved.
+- `exhaustive` runs the inner code as it is, checking the inner contract on the way.
 
 Values in conditions are integers, as at run time, so write `% 256` where a cell
 wraps. A contract that starts at a mark is proved for any position of the mark (it
