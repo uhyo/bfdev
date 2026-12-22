@@ -525,9 +525,17 @@ fn prove_with_smt() {
     // A broken multiply: the restore loop moves one cell too far.
     let src = std::fs::read_to_string("examples/contracts/multiply.bf").unwrap().replace(">>[-<<+>>]", ">>[-<<<+>>>]");
     let f = temp("mulbug.bf", &src);
+    // The solver alone sees that the invariant breaks, but its example input passes
+    // when run (the break needs a pass of the loop), so it cannot call it a failure...
     let (v, code) = json(&["prove", &f, "--method", "smt"]);
+    assert_eq!(code, 6, "{v}");
+    let msg = v["contracts"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("may break the invariant") && msg.contains("passes when run"), "{v}");
+    // ...and the default then runs every input, which finds the failing ones.
+    let (v, code) = json(&["prove", &f]);
     assert_eq!(code, 4, "{v}");
-    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("may break the invariant"), "{v}");
+    assert_eq!(v["contracts"][0]["method"], "exhaustive", "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("first: a=1 b=1"), "{v}");
     // A loop that is not a known pattern and has no invariant cannot be proved.
     let g = temp("noinv.bf", "{layout M: a=0 b=1 t=2}{requires mark M t=0 modifies a b t}[->[->+<]<]{ensures p=M a=0}\n");
     let (v, code) = json(&["prove", &g, "--method", "smt"]);

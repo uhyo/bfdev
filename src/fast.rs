@@ -310,6 +310,8 @@ pub struct Exec {
     /// Annotations compiled on the first run.
     canns: Vec<crate::cann::CAnn>,
     undo: Vec<(u32, Option<i64>)>,
+    /// Stop (as if at the end) when reaching this IR index.
+    pub stop: usize,
 }
 
 const CHECK_EVERY: u32 = 1 << 20;
@@ -328,6 +330,7 @@ impl Exec {
             scratch: Vec::new(),
             canns: Vec::new(),
             undo: Vec::new(),
+            stop: usize::MAX,
         }
     }
 
@@ -357,7 +360,7 @@ impl Exec {
         if self.canns.len() != p.annots.len() {
             self.canns = crate::cann::compile_all(p, m);
         }
-        let len = self.ir.len();
+        let len = self.ir.len().min(self.stop);
         loop {
             if ip >= len {
                 bail!(Halt::End);
