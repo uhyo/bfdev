@@ -238,6 +238,11 @@ enum Command {
         /// Write each contract's SMT-LIB script to this directory.
         #[arg(long)]
         emit_smt: Option<PathBuf>,
+        /// Prove every contract again, even one proved in an earlier run with the
+        /// same code, contract and settings (kept in $BFDEV_CACHE, else
+        /// ~/.cache/bfdev/proofs; BFDEV_CACHE=off turns that off).
+        #[arg(long)]
+        no_cache: bool,
         /// Cell width in bits: 8, 16 or 32 [default: 8]
         #[arg(long)]
         cells: Option<u32>,
@@ -1118,7 +1123,7 @@ fn main() {
         Command::Trace { file, sem, io, from_step, limit, lines } => cmd_trace(file, sem, io, *from_step, *limit, lines.as_deref(), j),
         Command::Profile { file, sem, io, top } => cmd_profile(file, sem, io, *top, j),
         Command::Test { paths, filter } => cmd_test(paths, filter.as_deref(), j),
-        Command::Prove { files, method, line, max_cases, max_steps, timeout, solver, smt_timeout, emit_smt, cells, overflow } => {
+        Command::Prove { files, method, line, max_cases, max_steps, timeout, solver, smt_timeout, emit_smt, no_cache, cells, overflow } => {
             let sem = Sem { cells: *cells, overflow: overflow.clone(), ..Sem::default() };
             let opt = prove::Options {
                 method: prove::Method::Auto,
@@ -1128,6 +1133,7 @@ fn main() {
                 emit: emit_smt.clone(),
                 timeout: *timeout,
                 quick: None,
+                cache: !*no_cache,
             };
             cmd_prove(files, method, *line, opt, &sem, j)
         }

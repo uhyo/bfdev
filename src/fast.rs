@@ -312,6 +312,10 @@ pub struct Exec {
     undo: Vec<(u32, Option<i64>)>,
     /// Stop (as if at the end) when reaching this IR index.
     pub stop: usize,
+    /// For `run_window`: the logical cells the program may touch (lowest, highest).
+    pub window: (i64, i64),
+    /// `reach` of each op, as tape offsets (lo > hi: touches nothing).
+    reach_tab: Vec<(i64, i64)>,
 }
 
 const CHECK_EVERY: u32 = 1 << 20;
@@ -331,6 +335,8 @@ impl Exec {
             canns: Vec::new(),
             undo: Vec::new(),
             stop: usize::MAX,
+            window: (i64::MIN, i64::MAX),
+            reach_tab: Vec::new(),
         }
     }
 
@@ -341,6 +347,31 @@ impl Exec {
 
     /// Run until the end, a fault, or a stop. `resume` skips a Break/Marker we stopped at.
     pub fn run<const PROF: bool>(&mut self, m: &mut Machine, p: &Program, stop_markers: bool, resume: bool) -> Halt {
+        self.run_impl::<PROF, false>(m, p, stop_markers, resume)
+    }
+
+    /// Like `run`, but stops with `Halt::Break` before an op that may touch a cell
+    /// outside `window`. It may stop for an op that would only pass over such a cell,
+    /// so a stop means "run it again more carefully", not a violation.
+    pub fn run_window(&mut self, m: &mut Machine, p: &Program) -> Halt {
+        self.run_impl::<false, true>(m, p, false, false)
+    }
+
+    /// The cells (relative to the pointer) an op may touch before it runs. A scan's
+    /// end is only known afterwards: it is checked then.
+    #[inline(always)]
+    fn reach(op: &Ir) -> Option<(i64, i64)> {
+        match op {
+            Ir::Add(_) | Ir::AddChecked(_) | Ir::Out | Ir::In | Ir::Open(_) | Ir::Close(_) => Some((0, 0)),
+            Ir::MoveOpen(d, _) | Ir::MoveClose(d, _) => Some((*d, *d)),
+            Ir::Block { lo, hi, .. } => Some((*lo, *hi)),
+            Ir::Mul { lo, hi, pre, .. } => Some((pre + lo, pre + hi)),
+            Ir::Scan { pre, .. } => Some((*pre, *pre)),
+            Ir::Move(_) | Ir::Marker | Ir::Assert(_) | Ir::Break => None,
+        }
+    }
+
+    fn run_impl<const PROF: bool, const WIN: bool>(&mut self, m: &mut Machine, p: &Program, stop_markers: bool, resume: bool) -> Halt {
         let limit = m.cfg.max_steps.unwrap_or(u64::MAX);
         let max_seconds = m.cfg.timeout.unwrap_or(0.0);
         let mut budget = CHECK_EVERY;
@@ -359,6 +390,9 @@ impl Exec {
         let mask = m.max as i64;
         if self.canns.len() != p.annots.len() {
             self.canns = crate::cann::compile_all(p, m);
+        }
+        if WIN && self.reach_tab.len() != self.ir.len() {
+            self.reach_tab = self.ir.iter().map(|o| Self::reach(&o.ir).unwrap_or((1, 0))).collect();
         }
         let len = self.ir.len().min(self.stop);
         loop {
@@ -380,6 +414,13 @@ impl Exec {
             let cur = ip;
             let before = m.steps;
             let op = &self.ir[ip];
+            if WIN {
+                let (a, b) = self.reach_tab[ip];
+                let at = m.ptr();
+                if a <= b && (at + a < self.window.0 || at + b > self.window.1) {
+                    bail!(Halt::Break);
+                }
+            }
             // The common cases, inline: wrapping cells and moves inside the tape as it
             // is. Anything else (growing the tape, overflow=error, faults, I/O,
             // annotations, stops) goes to `slow`, which handles every op.
@@ -502,6 +543,12 @@ impl Exec {
                 match self.slow::<PROF>(m, p, ip, stop_markers, wrap) {
                     Ok(next) => ip = next,
                     Err(h) => bail!(h),
+                }
+            }
+            if WIN && matches!(self.ir[cur].ir, Ir::Scan { .. }) {
+                let at = m.ptr();
+                if at < self.window.0 || at > self.window.1 {
+                    bail!(Halt::Break);
                 }
             }
             if PROF {
