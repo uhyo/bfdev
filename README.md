@@ -1,7 +1,7 @@
 # bfdev (working name)
 
 A development environment for writing **serious programs directly in Brainf\*ck**:
-run them, test them and debug them from the command line.
+run them, test them, debug them and prove their routines correct from the command line.
 
 It is built to be driven by AI agents as much as by people:
 
@@ -40,6 +40,8 @@ gives back portable BF (it notes on stderr when `{config}` settings are dropped)
 | `{layout F: sum=0 carry=+1}` | Names for cells relative to mark `F`, shown in state dumps and usable in assertions. `{layout n=1 ch=2}` names fixed cells. |
 | `{config cells=16 eof=keep}` | The program's own semantics. Command-line flags override it. |
 | `{nowrap}` | From here to `{wrap}` or the end of the enclosing loop body, `+` and `-` stop with an overflow error instead of wrapping. |
+| `{requires ...}` `{ensures ...}` | A contract for the code between them: what must hold before, what holds after (`old(x)` is a value from before), and with `modifies` which cells may change. Checked on every run; `bfdev prove` checks it for every input. See [Contracts and proofs](#contracts-and-proofs). |
+| `{invariant ...}` | Right after a loop's `[`: what holds each time the loop condition is tested. Used by `bfdev prove --method smt`. |
 
 `{config}` keys: `cells` (8, 16 or 32 bits), `overflow` (`wrap` or `error`), `eof`
 (`zero`, `keep` or `max`), `negative` (`error` or `allow`), `tape_limit`, `max_steps`,
@@ -164,6 +166,101 @@ first.
 ]                       // wrapping is allowed again after the loop
 ```
 
+### Contracts and proofs
+
+A contract describes one routine: what it needs, what it produces, and which cells
+it may change. Put `{requires ...}` before the code and `{ensures ...}` after it, in
+the same loop body.
+
+```bf
+// The classic divmod: n 0 d 0 0 0 0 becomes 0 n d-n%d n%d n/d 0 0
+{layout D: n=0 d=2 r=3 q=4}
+{requires mark D d>=2 @D+1=0 @D+3:D+6=0 modifies @D:D+4}
+[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]
+{ensures p=D n=0 @D+1=old(n) q=old(n)/old(d) r=old(n)%old(d) d=old(d)-r}
+```
+
+- `requires`: conditions on the cells when the routine starts. It may set marks
+  (`mark D`), which are set before its conditions are checked. A failure here means
+  the caller is at fault.
+- `ensures`: conditions when the routine ends. `old(e)` is the value `e` had when the
+  `requires` ran. A failure here means the routine is at fault.
+- `modifies a b @D+3:D+5` (in either annotation): the cells the routine may change.
+  Every other cell that the contract names must end with the value it started with.
+  Without `modifies` nothing is checked about which cells change.
+- `{invariant ...}` right after a loop's `[`: what holds each time the loop
+  condition is tested. It may use `old(...)`, and `decreases e` names a value that goes
+  down on every pass (without it, the loop's own cell must go down).
+
+`run`, `debug` and `test` check contracts like other assertions: the `requires` and
+the `ensures` when they are reached, and an invariant at the start of each pass.
+
+#### Proving a contract for every input
+
+`bfdev prove FILE...` shows that each contract holds for every input its `requires`
+allows, with the code finishing, and without the code touching any cell the contract
+does not name. That last rule is what makes the proof mean something: a cell the
+contract does not mention could hold anything, so the routine may not read it.
+
+```
+$ bfdev prove divmod.bf
+divmod.bf:9:1 {requires mark D d>=1 @D+1=0 @D+3:D+6=0 modifies @D:D+4}
+  FAILED: fails for 255 of 65,280 inputs; first: n=1 d=1: touches @D-3, which the contract does not name (add it to the requires, or to modifies) (1.0s)
+  at 10:33: [->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]
+1 contract(s): 0 proved, 1 failed, 0 not proved
+```
+
+Proving this routine found two things its usual description leaves out: it needs
+`d>=2` (with `d=1` the pointer ends three cells left of `n`), and it reads a seventh
+cell, `D+6`, which must be 0.
+
+There are two methods. `--method auto` (the default) picks one per contract.
+
+| Method | How | Good for |
+| --- | --- | --- |
+| `exhaustive` | Runs the code once for every value of the cells the contract names, keeping the inputs the `requires` allows. With 8-bit cells this is a complete proof, termination included, for routines with two or three free cells. A cell fixed with `x=0` in the `requires` counts as one value; `x<=25` narrows it. | Any code, including loops that move the pointer. Needs no invariants. |
+| `smt` | Runs the code symbolically and asks an SMT solver (z3) to show every condition for all values at once. | Routines with many input cells, or loops that run a long time. Needs an `{invariant}` on loops that are not simple. |
+
+`auto` uses `smt` first when the contract's loops have invariants, and otherwise
+`exhaustive` when the inputs fit in `--max-cases` (default 1,048,576).
+
+With `smt`, each loop is handled in one of three ways:
+
+- clear, move and multiply loops (`[-]`, `[->+<]`, `[->++>+<<]`) are summarized
+  without help;
+- a loop that one pass always leaves at 0, like `[-[-<<+>>]]`, is treated as an `if`;
+- any other loop needs an `{invariant ...}`. prove then shows that it holds when the
+  loop is reached, that one pass keeps it, and that the loop's cell (or `decreases`)
+  goes down. After the loop it knows only the invariant and that the cell is 0.
+
+```bf
+{layout M: a=0 b=1 prod=2 tmp=3}
+{requires mark M prod=0 tmp=0 modifies a prod}
+[{invariant b=old(b) tmp=0 prod=(old(a)-a)*b%256}
+  >[->+>+<<]>>[-<<+>>]<<<-
+]
+{ensures p=M a=0 b=old(b) prod=old(a)*old(b)%256 tmp=0}
+```
+
+The `smt` method cannot follow loops that move the pointer, such as the scans inside
+divmod; use `exhaustive` for those. A failure shows a counterexample: the inputs, and
+for a loop the cells at the start of the pass that breaks the invariant. A failed
+invariant may mean the code is wrong, or that the invariant says too little.
+
+Values in conditions are integers, as at run time, so write `% 256` where a cell
+wraps. A contract that starts at a mark is proved for any position of the mark (it
+assumes the tape reaches as far left as the code moves); one whose `requires` says
+`p=7` starts at cell 7, and may use fixed cells like `@3`.
+
+Options: `--method`, `--line N` (only the contract on that line), `--max-cases`,
+`--max-steps` (per input), `--timeout` (seconds of exhaustive search per contract,
+default 60), `--solver "CMD"` (default `z3 -in -t:20000`, or `$BFDEV_SOLVER`),
+`--emit-smt DIR` (write the solver scripts), `--cells`, `--overflow`. prove does not
+handle `,` inside a contract yet, nor `steps`, `out`, `read` or `last` with `smt`.
+
+Install z3 with `apt install z3`, `brew install z3` or `pip install z3-solver`. Only
+`--method smt` needs it.
+
 ## Commands
 
 | Command | What it does |
@@ -175,6 +272,7 @@ first.
 | `trace FILE` | One line per executed command (pointer and cell shown after it), with filters and a line cap. |
 | `profile FILE` | Hottest loops (entries, iterations, steps with and without nested loops) and hottest lines. |
 | `test PATH...` | Runs `*.bftest.toml` test files. |
+| `prove FILE...` | Proves each `{requires}`...`{ensures}` contract for every input (see [Contracts and proofs](#contracts-and-proofs)). |
 | `strip FILE` | Prints portable BF. |
 
 Shared options for `run`, `debug`, `trace` and `profile`:
@@ -202,8 +300,9 @@ Shared options for `run`, `debug`, `trace` and `profile`:
 | 1 | runtime error: pointer left of 0, overflow with `--overflow error`, failed assertion |
 | 2 | bad command line |
 | 3 | limit reached: steps, timeout or output |
-| 4 | a test failed |
+| 4 | a test failed, or `prove` found a counterexample |
 | 5 | the program does not parse (unmatched bracket, bad annotation), or `check` found errors |
+| 6 | `prove` could not decide a contract (a loop without an invariant, no solver, a time limit) |
 
 ### Debugging without a session
 
@@ -346,6 +445,9 @@ The counter is 5, not 6: line 5 has one `+` too few.
 - Test routines on their own: write a case with `from`/`until` that runs just that
   part of the program on a prepared tape (`marks`, `tape_at`, `expect_at`), so the test
   keeps up with the program. `code` with inline BF works for a routine not written yet.
+- Give small routines a `{requires}`/`{ensures}` contract and run `bfdev prove`. A
+  routine with two or three input cells is proved by trying every input in about a
+  second, and the frame rule reports any cell it touches that you did not plan for.
 - Write long runs as `>*210` rather than counting 210 `>` by eye. Messages, `profile` and
   `annotate` then point at short lines.
 - Put comments after `//`. Bare prose is legal BF comment text, but punctuation in it

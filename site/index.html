@@ -50,7 +50,7 @@ h3{font-size:19px;margin:0 0 8px;font-weight:600}
 .split+.split{margin-top:clamp(48px,6vw,88px)}
 .kicker{color:var(--acc);font-weight:600;margin:0 0 10px;font-size:15px}
 .text p{color:var(--mute);margin:0 0 14px;max-width:34em}
-.loop{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;margin-top:28px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.loop{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;margin-top:28px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden}
 .loop div{background:var(--panel);padding:20px}
 .loop b{display:block;font:500 15px "Geist Mono",monospace;color:var(--acc);margin-bottom:6px}
 .loop p{margin:0;color:var(--mute);font-size:15px}
@@ -69,7 +69,7 @@ h3{font-size:19px;margin:0 0 8px;font-weight:600}
 .ex .bar i{display:block;height:100%;background:var(--acc);border-radius:5px}
 .ex .num{text-align:right;font-family:"Geist Mono",monospace;font-size:14px}
 .ex .tests{text-align:right;color:var(--dim);font-size:14px}
-.codes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:20px}
+.codes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:20px}
 .codes div{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--panel)}
 .codes b{font:600 22px "Geist Mono",monospace;color:var(--acc);margin-right:8px}
 .codes span{color:var(--mute);font-size:15px}
@@ -79,7 +79,7 @@ h3{font-size:19px;margin:0 0 8px;font-weight:600}
 footer{border-top:1px solid var(--line);color:var(--dim);font-size:15px}
 footer .wrap{display:flex;gap:24px;flex-wrap:wrap;justify-content:space-between}
 footer a{color:var(--mute)}
-@media(max-width:980px){.hero,.split,.qs{grid-template-columns:minmax(0,1fr)}.loop{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:980px){.hero,.split,.qs{grid-template-columns:minmax(0,1fr)}.loop{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:760px){.feats,.codes,.stats{grid-template-columns:minmax(0,1fr)}.ex li{grid-template-columns:minmax(0,1fr) 70px;row-gap:4px}.ex .what{grid-column:1/-1}.ex .bar{grid-column:1/-1;order:3}.ex .tests{display:none}nav .links{margin-left:0}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style>
@@ -121,6 +121,7 @@ digits.bf: 1 error(s), 0 warning(s); 28 commands, 2 loops (max depth 2), 3 asser
     <div><b>bfdev run</b><p>A fast interpreter that stops at the first failed assertion and shows the tape.</p></div>
     <div><b>bfdev test</b><p>Cases for whole programs and for single routines, in TOML next to the code.</p></div>
     <div><b>bfdev debug</b><p>Stop at a line, a comment, a step count or a condition, then look around.</p></div>
+    <div><b>bfdev prove</b><p>Show that a routine's contract holds for every input, not just the ones you tested.</p></div>
   </div>
 </div></section>
 
@@ -135,10 +136,10 @@ digits.bf: 1 error(s), 0 warning(s); 28 commands, 2 loops (max depth 2), 3 asser
     <div class="win"><div class="bar3"><i></i><i></i><i></i><span>terminal</span></div><pre><span class="pr">$</span> <span class="cmd">bfdev annotate decimal.bf</span>
 <span class="cm">    7 p=0   |</span> <span class="io">,</span>                                   <span class="cm">// @0 = n</span>
 <span class="cm">    8 p=0   |</span> <span class="mv">&gt;</span><span class="mv">&gt;</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="mv">&lt;</span><span class="mv">&lt;</span>                      <span class="cm">// @2 = 10</span>
-<span class="cm">   10 p=0..?|</span> <span class="lp">[</span><span class="ad">-</span><span class="mv">&gt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="ad">-</span><span class="lp">[</span><span class="mv">&gt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="mv">&gt;</span><span class="lp">]</span><span class="mv">&gt;</span><span class="lp">[</span><span class="ad">+</span><span class="lp">[</span><span class="ad">-</span><span class="mv">&lt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="lp">]</span><span class="mv">&gt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="mv">&gt;</span><span class="lp">]</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="lp">]</span>
-<span class="cm">   11 p=?..0|</span> <span class="an">{p=0 @3&lt;10 @1=@4*10+@3 @2+@3=10}</span>     <span class="cm">// n = 10*(n/10) + n%10</span>
-<span class="cm">   12 p=0..4|</span> <span class="mv">&gt;</span><span class="mv">&gt;</span><span class="mv">&gt;</span><span class="mv">&gt;</span>                                <span class="cm">// p=4: n/10</span>
-<span class="cm">   13 p=4   |</span> <span class="mv">&gt;</span><span class="mv">&gt;</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="ad">+</span><span class="mv">&lt;</span><span class="mv">&lt;</span>                      <span class="cm">// @6 = 10</span></pre></div>
+<span class="cm">   11 p=0   |</span> <span class="an">{requires p=0 @1=0 @2=10 @3:6=0 modifies @0:4}</span>
+<span class="cm">   12 p=0..?|</span> <span class="lp">[</span><span class="ad">-</span><span class="mv">&gt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="ad">-</span><span class="lp">[</span><span class="mv">&gt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="mv">&gt;</span><span class="lp">]</span><span class="mv">&gt;</span><span class="lp">[</span><span class="ad">+</span><span class="lp">[</span><span class="ad">-</span><span class="mv">&lt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="lp">]</span><span class="mv">&gt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="mv">&gt;</span><span class="lp">]</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="lp">]</span>
+<span class="cm">   13 p=?..0|</span> <span class="an">{ensures p=0 @0=0 @1=old(@0) @4=old(@0)/10 @3=old(@0)%10 @2=10-@3}</span>
+<span class="cm">   14 p=0..4|</span> <span class="mv">&gt;</span><span class="mv">&gt;</span><span class="mv">&gt;</span><span class="mv">&gt;</span>                                <span class="cm">// p=4: n/10</span></pre></div>
   </div>
   <div class="split">
     <div class="win"><div class="bar3"><i></i><i></i><i></i><span>stack frame</span></div><pre><span class="an">{layout F: second=-2 top=-1 flag=0 digit=+1 tmp=+2}</span>
@@ -194,6 +195,29 @@ output: 0 bytes: &quot;&quot;</pre></div>
       <h2>Test one routine of the real program</h2>
       <p><code>from</code> and <code>until</code> pick lines of the program by their comments. The case runs just that part, with the program's own layout and settings, on cells you set by name.</p>
       <p>When the routine changes, the test runs the new code. Nothing to copy, nothing to keep in sync.</p>
+    </div>
+  </div>
+  <div class="split">
+    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>multiply.bf</span></div><pre><span class="an">{layout M: a=0 b=1 prod=2 tmp=3}</span>
+<span class="an">{requires mark M prod=0 tmp=0 modifies a prod}</span>
+<span class="lp">[</span><span class="an">{invariant b=old(b) tmp=0 prod=(old(a)-a)*b%256}</span>
+  <span class="mv">&gt;</span><span class="lp">[</span><span class="ad">-</span><span class="mv">&gt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="ad">+</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="lp">]</span>          <span class="cm">// add b to prod, and copy b to tmp</span>
+  <span class="mv">&gt;</span><span class="mv">&gt;</span><span class="lp">[</span><span class="ad">-</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="ad">+</span><span class="mv">&gt;</span><span class="mv">&gt;</span><span class="lp">]</span>          <span class="cm">// move tmp back to b</span>
+  <span class="mv">&lt;</span><span class="mv">&lt;</span><span class="mv">&lt;</span><span class="ad">-</span>                <span class="cm">// one pass done</span>
+<span class="lp">]</span>
+<span class="an">{ensures p=M a=0 b=old(b) prod=old(a)*old(b)%256 tmp=0}</span></pre><pre><span class="pr">$</span> <span class="cmd">bfdev prove divmod.bf</span>
+divmod.bf:9:1 {requires mark D d&gt;=1 @D+1=0 @D+3:D+6=0 modifies @D:D+4}
+  <span class="er">FAILED:</span> fails for 255 of 65,280 inputs; first: n=1 d=1:
+  touches @D-3, which the contract does not name (add it to the requires, or to modifies) (1.0s)
+  at 10:33: [-&gt;+&gt;-[&gt;+&gt;&gt;]&gt;[+[-&lt;+&gt;]&gt;+&gt;&gt;]&lt;&lt;&lt;&lt;&lt;&lt;]
+<span class="pr">$</span> <span class="cmd">bfdev prove multiply.bf</span>
+multiply.bf:8:1 {requires mark M prod=0 tmp=0 modifies a prod}
+  <span class="ok">proved:</span> an SMT solver showed all 14 conditions for every input (342ms)</pre></div>
+    <div class="text">
+      <p class="kicker">Proofs</p>
+      <h2>Prove a routine for every input</h2>
+      <p>A contract says what a routine needs and what it gives back. <code>bfdev prove</code> checks it for every input the <code>requires</code> allows, and fails if the routine touches any cell the contract does not name.</p>
+      <p>With 8-bit cells, trying all inputs of a two-cell routine takes about a second and needs nothing more. Here it found that the classic divmod breaks when dividing by 1. For longer loops, an <code>{invariant}</code> lets the z3 solver prove the routine at once.</p>
     </div>
   </div>
   <div class="split">
@@ -256,6 +280,7 @@ hottest loops (self = excluding nested loops; total = including them):
         <div><b>3</b><span>limit reached</span></div>
         <div><b>4</b><span>a test failed</span></div>
         <div><b>5</b><span>invalid program</span></div>
+        <div><b>6</b><span>not proved</span></div>
       </div>
     </div>
     <div class="win"><div class="bar3"><i></i><i></i><i></i><span>terminal</span></div><pre><span class="pr">$</span> <span class="cmd">bfdev --json run sum-buggy.bf -i 34</span>
@@ -275,7 +300,7 @@ hottest loops (self = excluding nested loops; total = including them):
 
 <section class="band alt" id="examples"><div class="wrap">
   <h2>Programs written with it</h2>
-  <p class="lead">Most of these were written by AI agents trying bfdev out, from a Game of Life on a torus to an interpreter for a stack language. Every one is in the repository with its tests: 374 cases in all.</p>
+  <p class="lead">Most of these were written by AI agents trying bfdev out, from a Game of Life on a torus to an interpreter for a stack language. Every one is in the repository with its tests: 379 cases in all.</p>
   <ul class="ex"><li><a href="https://github.com/uhyo/bfdev/tree/master/examples/life"><b>life</b></a><span class="what">Conway&#x27;s Game of Life on a torus, up to 40×40</span><span class="bar"><i style="width:100.0%"></i></span><span class="num">11,190</span><span class="tests">61 tests</span></li>
 <li><a href="https://github.com/uhyo/bfdev/tree/master/examples/stackvm"><b>stackvm</b></a><span class="what">an interpreter for a small stack language with loops and variables</span><span class="bar"><i style="width:84.3%"></i></span><span class="num">9,431</span><span class="tests">52 tests</span></li>
 <li><a href="https://github.com/uhyo/bfdev/tree/master/examples/pi"><b>pi</b></a><span class="what">the first 300 digits of π, by a spigot algorithm</span><span class="bar"><i style="width:70.5%"></i></span><span class="num">7,885</span><span class="tests">32 tests</span></li>

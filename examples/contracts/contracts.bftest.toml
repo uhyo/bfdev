@@ -1,0 +1,34 @@
+# Runs of the contract examples. The contracts are checked on every run; the
+# proofs themselves are `bfdev prove examples/contracts/*.bf`.
+
+[[case]]
+name = "divmod: 200 / 7"
+program = "divmod.bf"
+tape = [200, 0, 7]
+expect_tape = [0, 200, 3, 4, 28]
+expect_ptr = 0
+
+[[case]]
+name = "divmod: d = 1 breaks the routine"
+program = "divmod.bf"
+tape = [5, 0, 1]
+expect_error = "assert_failed"
+
+[[case]]
+name = "multiply: 13 * 21 = 273 = 17 (mod 256)"
+program = "multiply.bf"
+tape = [13, 21]
+expect_tape = [0, 21, 17]
+expect_ptr = 0
+
+[[case]]
+name = "max: 9 and 200"
+program = "max.bf"
+tape = [9, 200]
+expect_tape = [0, 0, 200]
+
+[[case]]
+name = "max: 200 and 9"
+program = "max.bf"
+tape = [200, 9]
+expect_tape = [0, 0, 200]

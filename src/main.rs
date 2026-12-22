@@ -2,6 +2,7 @@ mod cann;
 mod check;
 mod fast;
 mod machine;
+mod prove;
 mod snapshot;
 mod source;
 mod step;
@@ -23,12 +24,14 @@ const EXIT_FAULT: i32 = 1;
 const EXIT_LIMIT: i32 = 3;
 const EXIT_TEST_FAIL: i32 = 4;
 const EXIT_INVALID: i32 = 5;
+const EXIT_UNPROVED: i32 = 6;
 
 /// A development environment for writing Brainf*ck directly.
 ///
 /// Deterministic, non-interactive commands with optional JSON output (--json).
 /// Exit codes: 0 ok, 1 runtime error, 2 usage error, 3 limit reached
-/// (steps/timeout/output), 4 test failure, 5 invalid program.
+/// (steps/timeout/output), 4 test or proof failure, 5 invalid program,
+/// 6 a contract could not be proved either way.
 #[derive(Parser)]
 #[command(name = "bfdev", version)]
 struct Cli {
@@ -202,6 +205,41 @@ enum Command {
         /// Only run cases whose name contains this text.
         #[arg(long)]
         filter: Option<String>,
+    },
+    /// Prove each {requires ...} ... {ensures ...} contract for every input.
+    ///
+    /// Small contracts are proved by running every input the requires allows
+    /// (exhaustive); larger ones with an SMT solver (z3), using each loop's
+    /// {invariant ...}. The code may only touch the cells the contract names.
+    Prove {
+        files: Vec<PathBuf>,
+        /// auto (exhaustive when it fits in --max-cases, else smt), exhaustive or smt.
+        #[arg(long, default_value = "auto")]
+        method: String,
+        /// Only the contract whose {requires} is on this line.
+        #[arg(long)]
+        line: Option<u32>,
+        /// Most inputs the exhaustive method will try for one contract.
+        #[arg(long, default_value_t = 1 << 20)]
+        max_cases: u64,
+        /// Step limit for one input of the exhaustive method.
+        #[arg(long, default_value_t = 1_000_000)]
+        max_steps: u64,
+        /// Seconds the exhaustive method may spend on one contract.
+        #[arg(long, default_value_t = 60.0)]
+        timeout: f64,
+        /// SMT solver command that reads SMT-LIB 2 on stdin [default: $BFDEV_SOLVER or "z3 -in -t:20000"]
+        #[arg(long)]
+        solver: Option<String>,
+        /// Write each contract's SMT-LIB script to this directory.
+        #[arg(long)]
+        emit_smt: Option<PathBuf>,
+        /// Cell width in bits: 8, 16 or 32 [default: 8]
+        #[arg(long)]
+        cells: Option<u32>,
+        /// Cell overflow: wrap or error [default: wrap]
+        #[arg(long)]
+        overflow: Option<String>,
     },
     /// Remove comments, annotations and markers, leaving portable BF.
     Strip {
@@ -988,6 +1026,76 @@ fn cmd_strip(file: &PathBuf, keep_lines: bool, keep_markers: bool, json: bool) -
     EXIT_OK
 }
 
+fn cmd_prove(files: &[PathBuf], method: &str, line: Option<u32>, mut opt: prove::Options, sem: &Sem, json: bool) -> i32 {
+    if files.is_empty() {
+        die(json, 2, "give one or more .bf files to prove");
+    }
+    opt.method = match method {
+        "auto" => prove::Method::Auto,
+        "exhaustive" => prove::Method::Exhaustive,
+        "smt" => prove::Method::Smt,
+        m => die(json, 2, &format!("--method must be auto, exhaustive or smt (got {m})")),
+    };
+    let mut all: Vec<(String, prove::Outcome)> = Vec::new();
+    for file in files {
+        let p = load(file, json);
+        require_valid(&p, json);
+        let m = setup(&p, sem, &Io::default(), json);
+        let res = prove::prove(&p, &m.cfg, &opt, line);
+        if !json {
+            if res.is_empty() {
+                println!("{}: no {{requires ...}} ... {{ensures ...}} contracts{}", p.name, if line.is_some() { " on that line" } else { "" });
+            }
+            for o in &res {
+                let head = match o.status {
+                    "proved" => "proved",
+                    "failed" => "FAILED",
+                    _ => "not proved",
+                };
+                println!("{}:{}:{} {{{}}}", p.name, o.line, o.col, o.contract);
+                let time = if o.millis >= 1000 { format!("{:.1}s", o.millis as f64 / 1000.0) } else { format!("{}ms", o.millis) };
+                println!("  {head}: {} ({time})", o.message);
+                if let Some(at) = o.at {
+                    let src = p.lines.get((at.line - 1) as usize).map(|l| l.trim()).unwrap_or("");
+                    println!("  at {}:{}: {src}", at.line, at.col);
+                }
+                if !o.state.is_empty() {
+                    let s: Vec<String> = o.state.iter().map(|v| format!("{}={}", v.name, v.value)).collect();
+                    println!("  cells at that point: {}", s.join(" "));
+                }
+            }
+        }
+        all.extend(res.into_iter().map(|o| (p.name.clone(), o)));
+    }
+    let count = |s: &str| all.iter().filter(|(_, o)| o.status == s).count();
+    let (proved, failed, unknown) = (count("proved"), count("failed"), count("unknown"));
+    let code = if failed > 0 {
+        EXIT_TEST_FAIL
+    } else if unknown > 0 || all.is_empty() {
+        EXIT_UNPROVED
+    } else {
+        EXIT_OK
+    };
+    if json {
+        let list: Vec<Value> = all
+            .iter()
+            .map(|(f, o)| {
+                let mut v = serde_json::to_value(o).unwrap();
+                v["file"] = json!(f);
+                v
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({"status": if code == EXIT_OK { "proved" } else if failed > 0 { "failed" } else { "unproved" },
+                   "proved": proved, "failed": failed, "unknown": unknown, "contracts": list})
+        );
+    } else if !all.is_empty() {
+        println!("{} contract(s): {proved} proved, {failed} failed, {unknown} not proved", all.len());
+    }
+    code
+}
+
 fn main() {
     // Exit quietly when stdout is closed early (e.g. `bfdev annotate x.bf | head`).
     #[cfg(unix)]
@@ -1006,6 +1114,18 @@ fn main() {
         Command::Trace { file, sem, io, from_step, limit, lines } => cmd_trace(file, sem, io, *from_step, *limit, lines.as_deref(), j),
         Command::Profile { file, sem, io, top } => cmd_profile(file, sem, io, *top, j),
         Command::Test { paths, filter } => cmd_test(paths, filter.as_deref(), j),
+        Command::Prove { files, method, line, max_cases, max_steps, timeout, solver, emit_smt, cells, overflow } => {
+            let sem = Sem { cells: *cells, overflow: overflow.clone(), ..Sem::default() };
+            let opt = prove::Options {
+                method: prove::Method::Auto,
+                max_cases: *max_cases,
+                max_steps: *max_steps,
+                solver: solver.clone().or_else(|| std::env::var("BFDEV_SOLVER").ok()).unwrap_or_else(|| "z3 -in -t:20000".to_string()),
+                emit: emit_smt.clone(),
+                timeout: *timeout,
+            };
+            cmd_prove(files, method, *line, opt, &sem, j)
+        }
         Command::Strip { file, keep_lines, keep_markers } => cmd_strip(file, *keep_lines, *keep_markers, j),
     };
     exit(code)
