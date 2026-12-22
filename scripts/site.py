@@ -241,7 +241,7 @@ FEATURES = [
     ("Assertions that read like the code's own comments",
      "Write <code>{p=3 c&lt;10}</code> where you know the pointer and the cell. Expressions, ranges and named cells are allowed: <code>{@1=@4*10+@3}</code>, <code>{@F+1:F+8=0}</code>, <code>{digit&lt;10}</code>. They run on every pass and stop at the first one that fails, with the cells it read."),
     ("Frames that move, checked before you run",
-     "Big BF programs keep their work in records that slide along the tape. <code>{mark F}</code> names one, <code>{layout F: ...}</code> names its cells, and <code>check</code> follows the pointer from the mark, so a miscounted <code>&gt;</code> is an error before the program ever runs."),
+     "<code>{mark F}</code> names a frame, <code>{layout F: ...}</code> names its cells, and <code>check</code> follows the pointer from the mark, so a miscounted <code>&gt;</code> is an error before the program ever runs."),
     ("Tests for whole programs and for single routines",
      "A <code>.bftest.toml</code> file holds cases with input, expected output and expected cells. <code>from</code> and <code>until</code> run one routine of the real program on a prepared tape, so the tests keep up when the code changes."),
     ("Debugging without a session",
@@ -375,22 +375,22 @@ footer a{{color:var(--mute)}}
 
 <section class="band alt" id="how"><div class="wrap">
   <h2>The same loop as any modern language</h2>
-  <p class="lead">No other language compiles to BF here. You write the eight commands; bfdev adds what makes them possible to keep right.</p>
+  <p class="lead">bfdev adds what it takes to keep hand-written BF right.</p>
   <div class="loop">
     <div><b>bfdev check</b><p>Brackets, annotations and the pointer position on every line, before anything runs.</p></div>
     <div><b>bfdev run</b><p>A fast interpreter that stops at the first failed assertion and shows the tape.</p></div>
     <div><b>bfdev test</b><p>Cases for whole programs and for single routines, in TOML next to the code.</p></div>
     <div><b>bfdev debug</b><p>Stop at a line, a comment, a step count or a condition, then look around.</p></div>
-    <div><b>bfdev prove</b><p>Show that a routine's contract holds for every input, not just the ones you tested.</p></div>
+    <div><b>bfdev prove</b><p>Show that a routine's contract holds for every input, or get one that breaks it.</p></div>
   </div>
 </div></section>
 
 <section class="band" id="verify"><div class="wrap">
   <p class="kicker">Verification</p>
   <h2>Proved, not just tested</h2>
-  <p class="lead">A test shows that a routine works for the inputs you tried. A contract says what the routine needs and what it gives back, and <code>bfdev prove</code> shows that it holds for every input the contract allows. When it does not, you get the input that breaks it.</p>
+  <p class="lead">Put a contract on a routine, and <code>bfdev prove</code> shows that it holds for every input the contract allows.</p>
   <div class="points">
-    <p><b>A proof covers every input, not just the ones you thought to try.</b><span>Every value the contract allows, in every cell, and strings of any length.</span></p>
+    <p><b>When a proof fails, you get the input that breaks it.</b><span>For a loop, also the cells at the start of the pass that breaks the invariant.</span></p>
     <p><b>A routine cannot quietly change cells its contract does not name.</b><span>prove checks what the routine leaves alone as well as what it computes.</span></p>
     <p><b>Prove a routine once, then build on it.</b><span>A larger proof uses the inner routine's contract in place of its code.</span></p>
   </div>
@@ -407,7 +407,7 @@ footer a{{color:var(--mute)}}
     <div class="text">
       <p class="kicker">Loops that move</p>
       <h2>Strings of any length</h2>
-      <p>Loops over a string move the pointer by an amount that depends on the data. prove treats the tape as one unknown array: <code>next0(S)</code> is the first zero cell from S, and <code>@S:p-1=0</code> says every cell from S up to the pointer is clear.</p>
+      <p><code>prove</code> treats the tape as one unknown array: <code>next0(S)</code> is the first zero cell from S, and <code>@S:p-1=0</code> says every cell from S up to the pointer is clear.</p>
       <p>Plain scans like <code>[&gt;]</code> need no invariant at all. Step two cells per pass by mistake and the loop can jump over the terminator, which the proof points out.</p>
     </div>
     <div class="win"><div class="bar3"><i></i><i></i><i></i><span>clear.bf</span></div><pre>{bf(CLEAR_SRC)}</pre><pre>{term(CLEAR_TERM)}</pre></div>
@@ -443,7 +443,7 @@ footer a{{color:var(--mute)}}
     <div class="text">
       <p class="kicker">Marks and layouts</p>
       <h2>Name the cells of frames that move</h2>
-      <p>A stack, a list of records, an interpreter's code pointer: large BF programs keep their state in frames that slide along the tape. <code>{{mark F}}</code> records where this one is, and <code>{{layout F: ...}}</code> gives its cells names that show up in dumps and assertions.</p>
+      <p><code>{{mark F}}</code> records where a frame is, and <code>{{layout F: ...}}</code> gives its cells names that show up in dumps and assertions.</p>
       <p>Several frames can share field names: write <code>F.top</code> and <code>K.top</code>.</p>
     </div>
   </div>
