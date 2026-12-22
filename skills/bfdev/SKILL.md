@@ -9,8 +9,8 @@ bfdev runs, tests, debugs and proves Brainf*ck written by hand. Its handbook is
 built into the binary, so it always matches the installed version.
 
 1. Check that it is installed: `bfdev --version`. If it is not, install it with
-   `cargo install --git https://github.com/uhyo/bfdev` (needs Rust), or ask the
-   user how they want it installed.
+   `curl -fsSL https://raw.githubusercontent.com/uhyo/bfdev/master/install.sh | sh`
+   (Linux, macOS) or `cargo install bfdev`, after asking the user.
 2. Before writing a program, read the handbook: `bfdev guide`. It is short. For
    one part later, `bfdev guide TOPIC` (workflow, syntax, assertions, tests, debug,
    prove, pitfalls, example).
