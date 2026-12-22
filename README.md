@@ -65,6 +65,8 @@ side is an integer expression:
 | `@F+N` | the cell N to the right of mark `F` |
 | `name` | the value of a cell named in `{layout}` (or `@name`) |
 | `F` | the position recorded by `{mark F}` (when `F` is not a layout name) |
+| `@(e)` | the cell at the position e, e.g. `@(next0(F))` |
+| `next0(e)`, `prev0(e)` | the position of the first zero cell at or right of / at or left of position e |
 | `steps`, `out` | steps so far, output bytes so far |
 | `read` | input bytes read so far |
 | `last` | the byte the last `,` read (-1 at the end of the input) |
@@ -78,7 +80,9 @@ Operators are `=` (or `==`), `!=`, `<`, `<=`, `>`, `>=`. Inside parentheses a
 comparison is a value, 1 if true and 0 if false, so `{(flag=0) <= (@-14=1)}` says "if
 flag is 0 then @-14 is 1". As a special left side,
 `@A:B` checks every cell from A to B, each written as above (`@5:9`, `@+1:+8`,
-`@F+1:F+8`).
+`@F+1:F+8`). The ends may also be position expressions, as in `@F:p-1` (from F up to
+just before the pointer) or `@F:next0(F)-1` (the whole string at F); when the end is
+before the start, the range is empty and the check passes.
 
 Examples:
 
@@ -93,7 +97,9 @@ Examples:
 {last='\n' (c=0)+(c=1)=1}    // just read a newline; the cell is a 0/1 flag
 ```
 
-`p`, `c`, `read`, `last`, `steps`, `out`, `nowrap` and `wrap` are reserved and cannot be layout or mark
+`p`, `c`, `read`, `last`, `steps`, `out`, `nowrap`, `wrap`, `next0`, `prev0` and the
+contract words (`requires`, `ensures`, `invariant`, `modifies`, `reads`, `decreases`,
+`old`) are reserved and cannot be layout or mark
 names. `check` reports a name that is neither a layout name nor set by any `{mark}`.
 
 When an assertion fails, the message shows both sides and the cells it read, e.g.
@@ -186,6 +192,10 @@ the same loop body.
 - `ensures`: conditions when the routine ends. `old(e)` is the value `e` had when the
   `requires` ran. A failure here means the routine is at fault.
 - `modifies a b @D+3:D+5` (in either annotation): the cells the routine may change.
+  A range may have expression ends: `modifies @S:next0(S)`.
+- `reads @S:next0(S)` (in the requires): cells the routine may look at without
+  changing them. Naming them matters for `bfdev prove`, which allows the code to
+  touch only cells the contract names.
   Every other cell that the contract names must end with the value it started with.
   Without `modifies` nothing is checked about which cells change.
 - `{invariant ...}` right after a loop's `[`: what holds each time the loop
@@ -243,8 +253,35 @@ With `smt`, each loop is handled in one of three ways:
 {ensures p=M a=0 b=old(b) prod=old(a)*old(b)%256 tmp=0}
 ```
 
-The `smt` method cannot follow loops that move the pointer, such as the scans inside
-divmod; use `exhaustive` for those, or give that code a contract of its own (below). A failure shows a counterexample: the inputs, and
+#### Loops that move the pointer
+
+When the pointer moves by an amount that depends on the data, as in a scan `[>]` or a
+loop over a string, `smt` switches to its array method: the tape is one unknown
+array and the pointer an unknown position.
+
+- A plain scan, `[>]`, `[<]`, `[>>>]` and the like, needs no invariant: the pointer
+  stops at the first zero cell along the way.
+- Any other such loop needs an `{invariant ...}` with `decreases`. Range conditions
+  with expression ends say what holds up to the pointer.
+
+```bf
+// Clear a zero-terminated string at S.
+{requires mark S modifies @S:next0(S)}
+[{invariant p>=S p<=old(next0(S)) @S:p-1=0 @p:old(next0(S))-1!=0 @(old(next0(S)))=0 decreases old(next0(S))-p}
+  [-]>
+]
+{ensures p=old(next0(S)) @S:p-1=0}
+```
+
+The invariant says that before each pass everything from S up to the pointer is 0,
+the rest of the string is still non-zero, and the terminator is still 0. Leave out
+the last part and prove reports that one pass may break `p<=old(next0(S))`: without
+it, nothing stops the loop from clearing the terminator and running on.
+
+A range whose length depends on the input, like `@S:next0(S)`, cannot be tried
+input by input, so such contracts use only `smt`. The array method's conditions are
+quantified formulas, which take the solver longer (a fraction of a second for the
+examples, more for complex invariants); when it gives up, prove says so. A failure shows a counterexample: the inputs, and
 for a loop the cells at the start of the pass that breaks the invariant. A failed
 invariant may mean the code is wrong, or that the invariant says too little.
 
@@ -287,6 +324,11 @@ digits.bf:15:1 {requires p=D+4 @D+5=0 @D+6=10 @D+7:D+10=0 @D+4<=25 modifies @D+4
   `--line N`, prove also proves the contracts that one uses; if one is not proved, the
   outer one is reported as not proved.
 - `exhaustive` runs the inner code as it is, checking the inner contract on the way.
+
+`next0` assumes what holds on a real tape: there is always a zero cell further right,
+because cells past the ones in use are 0. The cells on the way must still be ones the
+contract names. `prev0` and left scans assume the same to the left, like other
+contracts that start at a mark.
 
 Values in conditions are integers, as at run time, so write `% 256` where a cell
 wraps. A contract that starts at a mark is proved for any position of the mark (it

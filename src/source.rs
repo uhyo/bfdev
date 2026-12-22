@@ -151,6 +151,14 @@ pub enum Expr {
     Old(Box<Expr>),
     /// `old(e)` after linking: index into the contract's saved values.
     OldRef(u32),
+    /// The position of an address (a range end such as `F+3` in `@F+3:p-1`).
+    Pos(Addr),
+    /// `next0(e)`: the position of the first zero cell at or right of position e.
+    Next0(Box<Expr>),
+    /// `prev0(e)`: the position of the first zero cell at or left of position e.
+    Prev0(Box<Expr>),
+    /// `@(e)`: the value of the cell at position e.
+    AtPos(Box<Expr>),
 }
 
 impl Expr {
@@ -170,7 +178,8 @@ impl Expr {
         match self {
             Expr::Name(n) => out.push(n.clone()),
             Expr::At(Addr { base: Base::Name(n), .. }) => out.push(n.clone()),
-            Expr::Neg(e) | Expr::Old(e) => e.names(out),
+            Expr::Neg(e) | Expr::Old(e) | Expr::Next0(e) | Expr::Prev0(e) | Expr::AtPos(e) => e.names(out),
+            Expr::Pos(Addr { base: Base::Name(n), .. }) => out.push(n.clone()),
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
                 a.names(out);
                 b.names(out);
@@ -183,7 +192,7 @@ impl Expr {
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Neg(e) | Expr::Old(e) => e.walk(f),
+            Expr::Neg(e) | Expr::Old(e) | Expr::Next0(e) | Expr::Prev0(e) | Expr::AtPos(e) => e.walk(f),
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
                 a.walk(f);
                 b.walk(f);
@@ -211,7 +220,7 @@ impl Expr {
                 *self = Expr::OldRef(k as u32);
                 Ok(())
             }
-            Expr::Neg(e) => e.link_olds(olds),
+            Expr::Neg(e) | Expr::Next0(e) | Expr::Prev0(e) | Expr::AtPos(e) => e.link_olds(olds),
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
                 a.link_olds(olds)?;
                 b.link_olds(olds)
@@ -273,6 +282,9 @@ impl BinOp {
 pub enum Lhs {
     /// `@N:M`, `@+1:+8`, `@F+1:F+8`: every cell in the range
     Range(Addr, Addr),
+    /// `@F:p-1`, `@F:next0(F)-1`: every cell between two positions given as expressions
+    /// (an empty range when the end is before the start)
+    Span(Expr, Expr),
     Expr(Expr),
 }
 
@@ -309,6 +321,11 @@ pub struct Annotation {
     /// `modifies a b @F+3:F+5` (requires/ensures): the cells the contract may change.
     /// `None` when the contract does not say, and then nothing is checked.
     pub modifies: Option<Vec<(Addr, Addr)>>,
+    /// `modifies @F:next0(F)`: ranges whose ends are expressions.
+    pub modifies_spans: Vec<(Expr, Expr)>,
+    /// `reads @F:next0(F)` (requires): cells the code may read but not change.
+    pub reads: Vec<(Addr, Addr)>,
+    pub reads_spans: Vec<(Expr, Expr)>,
     /// `decreases e` (invariant): a value that goes down on every pass.
     pub decreases: Option<Expr>,
     /// Requires: the expressions of `old(...)` used before the matching ensures.
@@ -316,13 +333,24 @@ pub struct Annotation {
     /// Requires: the cells the contract names; those `modifies` does not cover must not
     /// change (checked at ensures).
     pub keep: Vec<(Addr, Addr)>,
+    /// Requires: named ranges whose ends are expressions (evaluated when it runs).
+    pub keep_spans: Vec<(Expr, Expr)>,
     /// Requires/ensures: index of the matching annotation (NONE if unmatched).
     pub pair: u32,
 }
 
 impl Annotation {
     pub fn plain(pos: Pos, text: String, conds: Vec<Cond>, marks: Vec<(String, Option<Expr>)>) -> Annotation {
-        Annotation { pos, text, conds, marks, kind: AnnKind::Assert, modifies: None, decreases: None, olds: Vec::new(), keep: Vec::new(), pair: NONE }
+        Annotation { pos, text, conds, marks, kind: AnnKind::Assert, modifies: None,
+            modifies_spans: Vec::new(),
+            reads: Vec::new(),
+            reads_spans: Vec::new(),
+            decreases: None,
+            olds: Vec::new(),
+            keep: Vec::new(),
+            keep_spans: Vec::new(),
+            pair: NONE,
+        }
     }
 }
 
@@ -399,6 +427,9 @@ pub struct AssertParts {
     pub conds: Vec<Cond>,
     pub marks: Vec<(String, Option<Expr>)>,
     pub modifies: Option<Vec<(Addr, Addr)>>,
+    pub modifies_spans: Vec<(Expr, Expr)>,
+    pub reads: Vec<(Addr, Addr)>,
+    pub reads_spans: Vec<(Expr, Expr)>,
     pub decreases: Option<Expr>,
 }
 
@@ -480,27 +511,68 @@ fn is_ident(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub const RESERVED: [&str; 20] = [
+pub const RESERVED: [&str; 23] = [
     "p", "ptr", "c", "cell", "steps", "out", "read", "last", "mark", "assert", "config", "layout", "nowrap", "wrap", "requires",
-    "ensures", "invariant", "modifies", "decreases", "old",
+    "ensures", "invariant", "modifies", "decreases", "old", "next0", "prev0", "reads",
 ];
 
-/// `name`, `@addr` or `@a:b` in a `modifies` list.
-fn parse_cells(tok: &str) -> Result<(Addr, Addr), String> {
-    if let Some(b) = tok.strip_prefix('@') {
-        if let Some((a, c)) = b.split_once(':') {
-            let (a, c) = (parse_addr(a)?, parse_addr(c)?);
-            if a.base == c.base && a.off > c.off {
-                return Err(format!("`{tok}`: range start is after range end"));
+/// One end of a range: a plain address (`F+3`, `-1`, `7`) or a position expression (`p-1`, `next0(F)`).
+fn parse_end(t: &str) -> Result<Result<Addr, Expr>, String> {
+    if let Ok(a) = parse_addr(t) {
+        let reserved = matches!(&a.base, Base::Name(n) if RESERVED.contains(&n.as_str()));
+        if !reserved {
+            return Ok(Ok(a));
+        }
+    }
+    parse_expr(t).map(Err)
+}
+
+/// Split `@a:b` at its top-level `:`.
+fn split_range(b: &str) -> Option<(&str, &str)> {
+    let mut depth = 0;
+    for (i, c) in b.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ':' if depth == 0 => return Some((&b[..i], &b[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `@a:b` as a plain range, or as a span when an end is an expression.
+fn parse_range(b: &str) -> Result<Lhs, String> {
+    let (a, c) = split_range(b).ok_or("not a range")?;
+    match (parse_end(a)?, parse_end(c)?) {
+        (Ok(x), Ok(y)) => {
+            if x.base == y.base && x.off > y.off {
+                return Err("range start is after range end".into());
             }
-            return Ok((a, c));
+            Ok(Lhs::Range(x, y))
+        }
+        (x, y) => {
+            let e = |v: Result<Addr, Expr>| match v {
+                Ok(a) => Expr::Pos(a),
+                Err(x) => x,
+            };
+            Ok(Lhs::Span(e(x), e(y)))
+        }
+    }
+}
+
+/// `name`, `@addr` or `@a:b` in a `modifies` list.
+fn parse_cells(tok: &str) -> Result<Lhs, String> {
+    if let Some(b) = tok.strip_prefix('@') {
+        if split_range(b).is_some() {
+            return parse_range(b).map_err(|e| format!("`{tok}`: {e}"));
         }
         let a = parse_addr(b)?;
-        return Ok((a.clone(), a));
+        return Ok(Lhs::Range(a.clone(), a));
     }
     if is_ident(tok) || tok.split_once('.').is_some_and(|(a, b)| is_ident(a) && is_ident(b)) {
         let a = Addr { base: Base::Name(tok.to_string()), off: 0 };
-        return Ok((a.clone(), a));
+        return Ok(Lhs::Range(a.clone(), a));
     }
     Err(format!("`{tok}` in `modifies` is not a cell: use a layout name, @F+3 or a range @F+3:F+5"))
 }
@@ -553,6 +625,9 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     let mut conds = Vec::new();
     let mut marks = Vec::new();
     let mut modifies: Option<Vec<(Addr, Addr)>> = None;
+    let mut modifies_spans: Vec<(Expr, Expr)> = Vec::new();
+    let mut reads: Vec<(Addr, Addr)> = Vec::new();
+    let mut reads_spans: Vec<(Expr, Expr)> = Vec::new();
     let mut decreases = None;
     let kind = match toks[0].as_str() {
         "requires" => AnnKind::Requires,
@@ -562,14 +637,33 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     };
     let mut i = if toks[0] == "assert" || kind != AnnKind::Assert { 1 } else { 0 };
     while i < toks.len() {
+        if toks[i] == "reads" {
+            if kind != AnnKind::Requires {
+                return Err("`reads` belongs in a {requires ...}".into());
+            }
+            i += 1;
+            while i < toks.len() && !toks[i].contains(['=', '<', '>']) && !["mark", "modifies", "reads", "decreases"].contains(&toks[i].as_str()) {
+                match parse_cells(&toks[i])? {
+                    Lhs::Range(a, b) => reads.push((a, b)),
+                    Lhs::Span(a, b) => reads_spans.push((a, b)),
+                    Lhs::Expr(_) => unreachable!(),
+                }
+                i += 1;
+            }
+            continue;
+        }
         if toks[i] == "modifies" {
             if !matches!(kind, AnnKind::Requires | AnnKind::Ensures) {
                 return Err("`modifies` belongs in a {requires ...} or {ensures ...}".into());
             }
             let list = modifies.get_or_insert_with(Vec::new);
             i += 1;
-            while i < toks.len() && !toks[i].contains(['=', '<', '>']) && !["mark", "modifies", "decreases"].contains(&toks[i].as_str()) {
-                list.push(parse_cells(&toks[i])?);
+            while i < toks.len() && !toks[i].contains(['=', '<', '>']) && !["mark", "modifies", "reads", "decreases"].contains(&toks[i].as_str()) {
+                match parse_cells(&toks[i])? {
+                    Lhs::Range(a, b) => list.push((a, b)),
+                    Lhs::Span(a, b) => modifies_spans.push((a, b)),
+                    Lhs::Expr(_) => unreachable!(),
+                }
                 i += 1;
             }
             continue;
@@ -605,7 +699,7 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     if kind == AnnKind::Invariant && !marks.is_empty() {
         return Err("an {invariant} cannot set marks; put {mark ...} before the loop".into());
     }
-    Ok(Annotated::Assert(AssertParts { kind, conds, marks, modifies, decreases }))
+    Ok(Annotated::Assert(AssertParts { kind, conds, marks, modifies, modifies_spans, reads, reads_spans, decreases }))
 }
 
 /// Find the comparison operator outside parentheses and quotes.
@@ -656,14 +750,7 @@ pub fn parse_cond(s: &str) -> Result<Cond, String> {
         return Err(format!("`{s}`: bad operator"));
     }
     let lhs = match l.strip_prefix('@') {
-        Some(b) if b.contains(':') && !b.contains(['(', ')', '*', '/', '%']) => {
-            let (a, c) = b.split_once(':').unwrap();
-            let (a, c) = (parse_addr(a).map_err(|e| format!("`{s}`: {e}"))?, parse_addr(c).map_err(|e| format!("`{s}`: {e}"))?);
-            if a.base == c.base && a.off > c.off {
-                return Err(format!("`{s}`: range start is after range end"));
-            }
-            Lhs::Range(a, c)
-        }
+        Some(b) if split_range(b).is_some() => parse_range(b).map_err(|e| format!("`{s}`: {e}"))?,
         _ => Lhs::Expr(parse_expr(l).map_err(|e| format!("`{s}`: {e}"))?),
     };
     let rhs = parse_expr(r).map_err(|e| format!("`{s}`: {e}"))?;
@@ -818,6 +905,16 @@ impl ExprParser {
                 let lit: String = self.c[start..self.i].iter().collect();
                 char_literal(&lit).map(Expr::Int)
             }
+            Some('@') if self.c.get(self.i + 1) == Some(&'(') => {
+                // @(e): the cell at a computed position.
+                self.i += 2;
+                let e = self.cmp()?;
+                if self.peek() != Some(')') {
+                    return Err("missing `)` after @(...".into());
+                }
+                self.i += 1;
+                Ok(Expr::AtPos(Box::new(e)))
+            }
             Some('@') => {
                 self.i += 1;
                 // @+3, @-2, @5, @F, @F+3, @F-1
@@ -844,6 +941,15 @@ impl ExprParser {
             Some(c) if c.is_ascii_digit() => self.number().map(Expr::Int),
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let w = self.word();
+                if (w == "next0" || w == "prev0") && self.peek() == Some('(') {
+                    self.i += 1;
+                    let e = self.cmp()?;
+                    if self.peek() != Some(')') {
+                        return Err(format!("missing `)` after {w}(..."));
+                    }
+                    self.i += 1;
+                    return Ok(if w == "next0" { Expr::Next0(Box::new(e)) } else { Expr::Prev0(Box::new(e)) });
+                }
                 if w == "old" && self.peek() == Some('(') {
                     self.i += 1;
                     let e = self.cmp()?;
@@ -937,7 +1043,8 @@ pub fn qualify_expr(e: &mut Expr, fields: &[(String, Addr)]) -> Result<(), Strin
             Ok(())
         }
         Expr::At(a) => qualify_addr(a, fields),
-        Expr::Neg(x) | Expr::Old(x) => qualify_expr(x, fields),
+        Expr::Neg(x) | Expr::Old(x) | Expr::Next0(x) | Expr::Prev0(x) | Expr::AtPos(x) => qualify_expr(x, fields),
+        Expr::Pos(a) => qualify_addr(a, fields),
         Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
             qualify_expr(a, fields)?;
             qualify_expr(b, fields)
@@ -971,6 +1078,10 @@ impl Program {
             Lhs::Range(a, b) => {
                 qualify_addr(a, &self.fields)?;
                 qualify_addr(b, &self.fields)?;
+            }
+            Lhs::Span(a, b) => {
+                qualify_expr(a, &self.fields)?;
+                qualify_expr(b, &self.fields)?;
             }
         }
         qualify_expr(&mut c.rhs, &self.fields)
@@ -1085,6 +1196,9 @@ impl Program {
                         let mut ann = Annotation::plain(pos, text.trim().to_string(), a.conds, a.marks);
                         ann.kind = a.kind;
                         ann.modifies = a.modifies;
+                        ann.modifies_spans = a.modifies_spans;
+                        ann.reads = a.reads;
+                        ann.reads_spans = a.reads_spans;
                         ann.decreases = a.decreases;
                         annots.push(ann);
                         ops.push(Op { kind: OpKind::Assert(id), pos });
@@ -1261,6 +1375,7 @@ impl Program {
                 let r = match &mut c.lhs {
                     Lhs::Expr(e) => qualify_expr(e, &fields),
                     Lhs::Range(a, b) => qualify_addr(a, &fields).and_then(|_| qualify_addr(b, &fields)),
+                    Lhs::Span(a, b) => qualify_expr(a, &fields).and_then(|_| qualify_expr(b, &fields)),
                 }
                 .and_then(|_| qualify_expr(&mut c.rhs, &fields));
                 err = err.or(r.err());
@@ -1270,6 +1385,12 @@ impl Program {
             }
             if let Some(e) = ann.decreases.as_mut() {
                 err = err.or(qualify_expr(e, &fields).err());
+            }
+            for (a, b) in ann.modifies_spans.iter_mut().chain(ann.reads_spans.iter_mut()) {
+                err = err.or(qualify_expr(a, &fields).err()).or(qualify_expr(b, &fields).err());
+            }
+            for (a, b) in ann.reads.iter_mut() {
+                err = err.or(qualify_addr(a, &fields).err()).or(qualify_addr(b, &fields).err());
             }
             for (a, b) in ann.modifies.iter_mut().flatten() {
                 err = err.or(qualify_addr(a, &fields).err()).or(qualify_addr(b, &fields).err());
@@ -1499,9 +1620,16 @@ fn link_contracts(
         // Link old(...) to the innermost open contract.
         let uses_old = {
             let ann = &annots[a as usize];
-            ann.conds.iter().any(|c| c.rhs.has_old() || matches!(&c.lhs, Lhs::Expr(e) if e.has_old()))
-                || ann.marks.iter().any(|(_, e)| e.as_ref().is_some_and(|e| e.has_old()))
+            ann.conds.iter().any(|c| {
+                c.rhs.has_old()
+                    || match &c.lhs {
+                        Lhs::Expr(e) => e.has_old(),
+                        Lhs::Span(a, b) => a.has_old() || b.has_old(),
+                        Lhs::Range(..) => false,
+                    }
+            }) || ann.marks.iter().any(|(_, e)| e.as_ref().is_some_and(|e| e.has_old()))
                 || ann.decreases.as_ref().is_some_and(|e| e.has_old())
+                || ann.modifies_spans.iter().any(|(a, b)| a.has_old() || b.has_old())
         };
         if uses_old {
             match stack.last() {
@@ -1509,9 +1637,14 @@ fn link_contracts(
                     let mut olds = std::mem::take(&mut annots[r as usize].olds);
                     let ann = &mut annots[a as usize];
                     let mut err = None;
+                    for (a, b) in ann.modifies_spans.iter_mut() {
+                        err = err.or(a.link_olds(&mut olds).err()).or(b.link_olds(&mut olds).err());
+                    }
                     for c in ann.conds.iter_mut() {
-                        if let Lhs::Expr(e) = &mut c.lhs {
-                            err = err.or(e.link_olds(&mut olds).err());
+                        match &mut c.lhs {
+                            Lhs::Expr(e) => err = err.or(e.link_olds(&mut olds).err()),
+                            Lhs::Span(a, b) => err = err.or(a.link_olds(&mut olds).err()).or(b.link_olds(&mut olds).err()),
+                            Lhs::Range(..) => {}
                         }
                         err = err.or(c.rhs.link_olds(&mut olds).err());
                     }
@@ -1565,13 +1698,21 @@ fn link_contracts(
             (a, b) => Some(a.into_iter().chain(b).flatten().collect()),
         };
         annots[r].modifies = mods.clone();
+        let extra = annots[e].modifies_spans.clone();
+        annots[r].modifies_spans.extend(extra);
         let Some(mods) = mods else { continue };
         // Every cell the contract names, minus what it may modify, must stay unchanged.
         let mut named: Vec<(Addr, Addr)> = Vec::new();
+        let mut spans: Vec<(Expr, Expr)> = Vec::new();
         for ann in [&annots[r], &annots[e]] {
             for c in &ann.conds {
                 if let Lhs::Range(a, b) = &c.lhs {
                     named.push((a.clone(), b.clone()));
+                }
+                if let Lhs::Span(a, b) = &c.lhs {
+                    if !spans.contains(&(a.clone(), b.clone())) && !a.has_old() && !b.has_old() {
+                        spans.push((a.clone(), b.clone()));
+                    }
                 }
                 let mut push = |x: &Expr| match x {
                     Expr::At(a) => named.push((a.clone(), a.clone())),
@@ -1599,6 +1740,7 @@ fn link_contracts(
             }
         }
         annots[r].keep = keep;
+        annots[r].keep_spans = spans;
     }
     contracts
 }

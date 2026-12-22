@@ -38,3 +38,11 @@ name = "digits: 237"
 program = "digits.bf"
 tape = [237]
 expect_at = { ones = 7, tens = 3, hundreds = 2 }
+
+[[case]]
+name = "strings: clear \"abc\""
+program = "strings.bf"
+tape = [0, 97, 98, 99]
+ptr = 1
+expect_tape = [0, 0, 0, 0]
+expect_ptr = 4

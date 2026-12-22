@@ -558,3 +558,54 @@ fn inner_contracts_are_summaries() {
     assert_ne!(v["contracts"][0]["status"], "proved", "{v}");
     assert_eq!(v["contracts"][2]["status"], "failed", "{v}");
 }
+
+#[test]
+fn ranges_with_expression_ends_and_next0() {
+    // At run time: @F:p-1 and next0 are evaluated like any condition.
+    let f = temp("span.bf", "{requires mark F}[[-]>]{ensures p=old(next0(F)) @F:p-1=0 @(p)=0}\n");
+    let (v, code) = json(&["run", &f, "--tape", "3,4,5,0,9"]);
+    assert_eq!(code, 0, "{v}");
+    let g = temp("span2.bf", "{requires mark F}[[-]>>]{ensures p=old(next0(F))}\n");
+    let (v, code) = json(&["run", &g, "--tape", "3,4,5,0,9"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("p=old(next0(F))"), "{v}");
+}
+
+#[test]
+fn prove_loops_that_move_the_pointer() {
+    if !have_solver() {
+        eprintln!("skipped: z3 is not installed");
+        return;
+    }
+    let (v, code) = json(&["prove", "examples/contracts/strings.bf"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["proved"], 2);
+    // Without the terminator in the invariant, one pass may run past it.
+    let src = std::fs::read_to_string("examples/contracts/strings.bf").unwrap().replace(" @(old(next0(S)))=0", "");
+    let f = temp("strings-weak.bf", &src);
+    let (v, code) = json(&["prove", &f]);
+    assert_eq!(code, 4, "{v}");
+    assert!(v["contracts"][1]["message"].as_str().unwrap().contains("may break the invariant `p<=old(next0(S))`"), "{v}");
+    // A scan over cells the contract does not name fails.
+    let g = temp("scan-unnamed.bf", "{requires mark F reads @F:F+3}[>]{ensures p>=F}\n");
+    let (v, code) = json(&["prove", &g, "--method", "smt"]);
+    assert_eq!(code, 4, "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("does not name"), "{v}");
+    // A loop that moves the pointer needs `decreases`.
+    let d = temp("nodec.bf", &src.replace(" decreases old(next0(S))-p", ""));
+    let (v, code) = json(&["prove", &d]);
+    assert_eq!(code, 6, "{v}");
+    assert!(v["contracts"][1]["message"].as_str().unwrap().contains("needs `decreases e`"), "{v}");
+    // Exhaustive cannot try every length.
+    let (v, code) = json(&["prove", "examples/contracts/strings.bf", "--method", "exhaustive"]);
+    assert_eq!(code, 6, "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("length depends on the input"), "{v}");
+    // The start position is never so large that F-1 wraps around (found by comparing methods).
+    let w = temp("wrap.bf", "{requires mark F @F-1=0 modifies @F-1:F}\n--\n{ensures p>F-1}\n");
+    let (v, code) = json(&["prove", &w, "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
+    // A stride-3 scan needs no invariant either.
+    let h = temp("scan3.bf", "{requires mark F reads @F:F+30 @F+30=0}[>>>]{ensures p>=F p<=F+30 (p-F)%3=0 @(p)=0}\n");
+    let (v, code) = json(&["prove", &h]);
+    assert_eq!(code, 0, "{v}");
+}

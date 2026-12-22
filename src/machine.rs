@@ -560,6 +560,37 @@ impl Machine {
             Expr::Neg(x) => self.value(x)?.checked_neg().ok_or("arithmetic overflow")?,
             Expr::Bin(op, a, b) => op.apply(self.value(a)?, self.value(b)?)?,
             Expr::Cmp(op, a, b) => op.apply(self.value(a)?, self.value(b)?) as i64,
+            Expr::Pos(a) => self.resolve(a)?,
+            Expr::AtPos(x) => self.at(self.value(x)?) as i64,
+            Expr::Next0(x) => {
+                // Cells past the end of the tape are 0, so this stops.
+                let mut i = self.value(x)?;
+                let end = self.tape.len() as i64 - self.org as i64;
+                while i < end && self.at(i) != 0 {
+                    i += 1;
+                }
+                i
+            }
+            Expr::Prev0(x) => {
+                let mut i = self.value(x)?;
+                let start = -(self.org as i64);
+                while self.at(i) != 0 {
+                    i -= 1;
+                    if i < start && !self.cfg.negative {
+                        return Err("prev0: no zero cell left of the position before cell 0".into());
+                    }
+                }
+                i
+            }
+        })
+    }
+
+    /// The two ends of a range condition, as cell numbers.
+    fn range_ends(&self, c: &Cond) -> Result<Option<(i64, i64)>, String> {
+        Ok(match &c.lhs {
+            Lhs::Range(a, b) => Some((self.resolve(a)?, self.resolve(b)?)),
+            Lhs::Span(a, b) => Some((self.value(a)?, self.value(b)?)),
+            Lhs::Expr(_) => None,
         })
     }
 
@@ -567,8 +598,8 @@ impl Machine {
     pub fn eval(&self, c: &Cond) -> Result<(bool, i64), String> {
         let want = self.value(&c.rhs)?;
         let v = match &c.lhs {
-            Lhs::Range(a, b) => {
-                let (a, b) = (self.resolve(a)?, self.resolve(b)?);
+            Lhs::Range(..) | Lhs::Span(..) => {
+                let (a, b) = self.range_ends(c)?.unwrap();
                 if b - a > 1_000_000 {
                     return Err("range is too large".into());
                 }
@@ -589,8 +620,8 @@ impl Machine {
     fn explain(&self, c: &Cond, v: i64) -> Option<String> {
         let want = self.value(&c.rhs).ok()?;
         match &c.lhs {
-            Lhs::Range(a, b) => {
-                let (a, b) = (self.resolve(a).ok()?, self.resolve(b).ok()?);
+            Lhs::Range(..) | Lhs::Span(..) => {
+                let (a, b) = self.range_ends(c).ok()??;
                 let i = (a..=b).find(|&i| !c.op.apply(self.at(i) as i64, want))?;
                 Some(format!("cell @{i} is {v} (range @{a}..@{b})"))
             }
@@ -669,6 +700,20 @@ impl Machine {
                         let mut may: Vec<(i64, i64)> = Vec::new();
                         for (x, y) in mods {
                             may.push((self.resolve(x).map_err(|e| fail(e, "modifies"))?, self.resolve(y).map_err(|e| fail(e, "modifies"))?));
+                        }
+                        for (x, y) in &a.modifies_spans {
+                            may.push((self.value(x).map_err(|e| fail(e, "modifies"))?, self.value(y).map_err(|e| fail(e, "modifies"))?));
+                        }
+                        let mut named: Vec<(i64, i64)> = Vec::new();
+                        for (x, y) in &a.keep_spans {
+                            named.push((self.value(x).map_err(|e| fail(e, "modifies"))?, self.value(y).map_err(|e| fail(e, "modifies"))?));
+                        }
+                        for (x, y) in named {
+                            for i in x..=y.min(x + 100_000) {
+                                if !may.iter().any(|&(a, b)| a <= i && i <= b) && !f.keep.iter().any(|&(j, _)| j == i) {
+                                    f.keep.push((i, self.at(i)));
+                                }
+                            }
                         }
                         for (x, y) in &a.keep {
                             let (x, y) = (self.resolve(x).map_err(|e| fail(e, "modifies"))?, self.resolve(y).map_err(|e| fail(e, "modifies"))?);

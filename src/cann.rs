@@ -37,6 +37,7 @@ pub enum CExpr {
 pub enum CLhs {
     Expr(CExpr),
     Range(CAddr, CAddr),
+    Span(CExpr, CExpr),
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +107,7 @@ impl Ctx<'_> {
             Expr::Neg(x) => CExpr::Neg(Box::new(self.expr(x))),
             Expr::Bin(op, a, b) => CExpr::Bin(*op, Box::new(self.expr(a)), Box::new(self.expr(b))),
             Expr::Cmp(op, a, b) => CExpr::Cmp(*op, Box::new(self.expr(a)), Box::new(self.expr(b))),
-            Expr::Old(_) | Expr::OldRef(_) => CExpr::Slow(e.clone()),
+            Expr::Old(_) | Expr::OldRef(_) | Expr::Pos(_) | Expr::Next0(_) | Expr::Prev0(_) | Expr::AtPos(_) => CExpr::Slow(e.clone()),
         }
     }
 }
@@ -127,6 +128,7 @@ pub fn compile_all(p: &Program, m: &mut Machine) -> Vec<CAnn> {
                     lhs: match &c.lhs {
                         Lhs::Expr(e) => CLhs::Expr(cx.expr(e)),
                         Lhs::Range(x, y) => CLhs::Range(cx.addr(x, 0), cx.addr(y, 0)),
+                        Lhs::Span(x, y) => CLhs::Span(cx.expr(x), cx.expr(y)),
                     },
                     op: c.op,
                     rhs: cx.expr(&c.rhs),
@@ -169,8 +171,12 @@ fn holds(m: &Machine, c: &CCond) -> Option<bool> {
     let want = value(m, &c.rhs)?;
     match &c.lhs {
         CLhs::Expr(e) => Some(c.op.apply(value(m, e)?, want)),
-        CLhs::Range(a, b) => {
-            let (a, b) = (addr(m, a)?, addr(m, b)?);
+        CLhs::Range(..) | CLhs::Span(..) => {
+            let (a, b) = match &c.lhs {
+                CLhs::Range(a, b) => (addr(m, a)?, addr(m, b)?),
+                CLhs::Span(a, b) => (value(m, a)?, value(m, b)?),
+                CLhs::Expr(_) => unreachable!(),
+            };
             if b - a > 1_000_000 {
                 return None;
             }
