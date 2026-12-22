@@ -801,10 +801,12 @@ fn suggest_finds_invariants_that_prove() {
     let g = temp("suggested.bf", &format!("{}{inv}{}", &bare[..start], &bare[start..]));
     let (v, code) = json(&["prove", &g, "--method", "smt"]);
     assert_eq!(code, 0, "{inv}: {v}");
-    // A loop that moves the pointer is not handled yet.
+    // A loop that moves the pointer over a string: where the pointer is, what is
+    // already 0 behind it, and how far it has to go.
     let (v, code) = json(&["suggest", "examples/contracts/strings.bf", "--line", "19"]);
-    assert_eq!(code, 6, "{v}");
-    assert_eq!(v["loops"][0]["status"], "skipped");
+    assert_eq!(code, 0, "{v}");
+    let inv = v["loops"][0]["invariant"].as_str().unwrap();
+    assert!(inv.contains("@S:p-1=0") && inv.contains("decreases old(next0(S))-p"), "{v}");
     // A file whose contracts all prove has nothing to suggest.
     let (v, code) = json(&["suggest", "examples/contracts/max.bf"]);
     assert_eq!(code, 0, "{v}");
