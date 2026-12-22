@@ -31,6 +31,8 @@ pub enum CExpr {
     Bin(BinOp, Box<CExpr>, Box<CExpr>),
     Cmp(CmpOp, Box<CExpr>, Box<CExpr>),
     Ite(Box<CExpr>, Box<CExpr>, Box<CExpr>),
+    /// `old(e)` of the innermost running contract, by index.
+    Old(u32),
     Slow(Expr),
 }
 
@@ -50,10 +52,16 @@ pub struct CCond {
 
 #[derive(Clone, Debug)]
 pub struct CAnn {
-    /// Contracts always take the plain evaluator (they save and check `old` values).
+    /// Take the plain evaluator (contracts whose ranges have expression ends).
     pub slow: bool,
+    pub kind: AnnKind,
     pub conds: Vec<CCond>,
     pub marks: Vec<(u32, Option<CExpr>)>,
+    /// Requires: the `old(...)` values to save.
+    pub olds: Vec<CExpr>,
+    /// Requires: `modifies` (None: not given, nothing is checked) and the named cells.
+    pub mods: Option<Vec<(CAddr, CAddr)>>,
+    pub keeps: Vec<(CAddr, CAddr)>,
 }
 
 struct Ctx<'a> {
@@ -109,7 +117,8 @@ impl Ctx<'_> {
             Expr::Bin(op, a, b) => CExpr::Bin(*op, Box::new(self.expr(a)), Box::new(self.expr(b))),
             Expr::Cmp(op, a, b) => CExpr::Cmp(*op, Box::new(self.expr(a)), Box::new(self.expr(b))),
             Expr::Ite(c, a, b) => CExpr::Ite(Box::new(self.expr(c)), Box::new(self.expr(a)), Box::new(self.expr(b))),
-            Expr::Old(_) | Expr::OldRef(_) | Expr::Pos(_) | Expr::Next0(_) | Expr::Prev0(_) | Expr::AtPos(_) => CExpr::Slow(e.clone()),
+            Expr::OldRef(k) => CExpr::Old(*k),
+            Expr::Old(_) | Expr::Pos(_) | Expr::Next0(_) | Expr::Prev0(_) | Expr::AtPos(_) => CExpr::Slow(e.clone()),
         }
     }
 }
@@ -122,7 +131,11 @@ pub fn compile_all(p: &Program, m: &mut Machine) -> Vec<CAnn> {
     p.annots
         .iter()
         .map(|a: &Annotation| CAnn {
-            slow: matches!(a.kind, AnnKind::Requires | AnnKind::Ensures),
+            slow: !a.modifies_spans.is_empty() || !a.keep_spans.is_empty(),
+            kind: a.kind,
+            olds: a.olds.iter().map(|e| cx.expr(e)).collect(),
+            mods: a.modifies.as_ref().map(|v| v.iter().map(|(x, y)| (cx.addr(x, 0), cx.addr(y, 0))).collect()),
+            keeps: a.keep.iter().map(|(x, y)| (cx.addr(x, 0), cx.addr(y, 0))).collect(),
             conds: a
                 .conds
                 .iter()
@@ -165,6 +178,7 @@ fn value(m: &Machine, e: &CExpr) -> Option<i64> {
         CExpr::Neg(x) => value(m, x)?.checked_neg()?,
         CExpr::Bin(op, a, b) => op.apply(value(m, a)?, value(m, b)?).ok()?,
         CExpr::Cmp(op, a, b) => op.apply(value(m, a)?, value(m, b)?) as i64,
+        CExpr::Old(k) => *m.frames.last()?.olds.get(*k as usize)?,
         CExpr::Ite(c, a, b) => {
             if value(m, c)? != 0 {
                 value(m, a)?
@@ -200,6 +214,20 @@ fn holds(m: &Machine, c: &CCond) -> Option<bool> {
 pub fn apply(m: &mut Machine, a: &CAnn, undo: &mut Vec<(u32, Option<i64>)>) -> bool {
     if a.slow {
         return false;
+    }
+    match a.kind {
+        AnnKind::Requires => return requires(m, a, undo),
+        AnnKind::Ensures if m.cfg.asserts => {
+            if !ensures_hold(m, a) {
+                return false;
+            }
+            if !set_marks(m, a, undo) {
+                return false;
+            }
+            m.frames.pop();
+            return true;
+        }
+        _ => {}
     }
     if m.cfg.asserts {
         for c in &a.conds {
@@ -238,4 +266,86 @@ pub fn apply(m: &mut Machine, a: &CAnn, undo: &mut Vec<(u32, Option<i64>)>) -> b
             true
         }
     }
+}
+
+/// `{requires}`: set its marks, check it, save the `old` values and the cells that
+/// must not change. Leaves the machine as it was when anything fails.
+fn requires(m: &mut Machine, a: &CAnn, undo: &mut Vec<(u32, Option<i64>)>) -> bool {
+    let last = m.last_mark;
+    if !set_marks(m, a, undo) {
+        return false;
+    }
+    if !m.cfg.asserts {
+        return true;
+    }
+    let back = |m: &mut Machine, undo: &mut Vec<(u32, Option<i64>)>| {
+        for (s, old) in undo.drain(..).rev() {
+            m.marks.set_slot(s, old);
+        }
+        m.last_mark = last;
+        false
+    };
+    if !a.conds.iter().all(|c| holds(m, c) == Some(true)) {
+        return back(m, undo);
+    }
+    let mut f = crate::machine::Frame::default();
+    for e in &a.olds {
+        match value(m, e) {
+            Some(v) => f.olds.push(v),
+            None => return back(m, undo),
+        }
+    }
+    if let Some(mods) = &a.mods {
+        let mut may: Vec<(i64, i64)> = Vec::with_capacity(mods.len());
+        for (x, y) in mods {
+            match (addr(m, x), addr(m, y)) {
+                (Some(x), Some(y)) => may.push((x, y)),
+                _ => return back(m, undo),
+            }
+        }
+        for (x, y) in &a.keeps {
+            let (Some(x), Some(y)) = (addr(m, x), addr(m, y)) else { return back(m, undo) };
+            for i in x..=y.min(x + 100_000) {
+                if !may.iter().any(|&(a, b)| a <= i && i <= b) && !f.keep.iter().any(|&(j, _)| j == i) {
+                    f.keep.push((i, m.at(i)));
+                }
+            }
+        }
+    }
+    m.frames.push(f);
+    true
+}
+
+/// `{ensures}`: its conditions hold and no kept cell changed.
+fn ensures_hold(m: &Machine, a: &CAnn) -> bool {
+    if !a.conds.iter().all(|c| holds(m, c) == Some(true)) {
+        return false;
+    }
+    match m.frames.last() {
+        Some(f) => f.keep.iter().all(|&(i, v)| m.at(i) == v),
+        None => true,
+    }
+}
+
+/// Set an annotation's marks; on failure undo them and return false.
+fn set_marks(m: &mut Machine, a: &CAnn, undo: &mut Vec<(u32, Option<i64>)>) -> bool {
+    undo.clear();
+    let last = m.last_mark;
+    for (s, e) in &a.marks {
+        let v = match e {
+            None => Some(m.ptr()),
+            Some(e) => value(m, e),
+        };
+        let Some(v) = v else {
+            for (s, old) in undo.drain(..).rev() {
+                m.marks.set_slot(s, old);
+            }
+            m.last_mark = last;
+            return false;
+        };
+        undo.push((*s, m.marks.get_slot(*s)));
+        m.marks.set_slot(*s, Some(v));
+        m.last_mark = Some(*s);
+    }
+    true
 }

@@ -58,7 +58,17 @@ pub(super) struct Arr<'a> {
     narrow: bool,
     /// Whether some loop could have been limited that way.
     narrowable: bool,
+    /// Commands left to follow pass by pass in loops without an invariant, for the
+    /// whole proof (nested loops share it).
+    unroll_left: usize,
 }
+
+/// Milliseconds per check in the running solver before it is retried in a fresh one.
+const SESSION_MS: u64 = 4000;
+/// Passes of a loop without an invariant that prove follows one by one.
+const MAX_PASSES: usize = 64;
+/// At most this many commands in all those passes, in one proof.
+const MAX_UNROLLED_OPS: usize = 20000;
 
 pub(super) fn smt_arr(s: &Setup, opt: &Options, o: &mut Outcome) {
     // First the cheaper encoding: a loop that moves the pointer may change any cell
@@ -82,7 +92,12 @@ pub(super) fn smt_arr(s: &Setup, opt: &Options, o: &mut Outcome) {
 fn smt_arr_run(s: &Setup, opt: &Options, o: &mut Outcome, narrow: bool) -> Option<bool> {
     o.method = "smt";
     let sv = match Solver::start(&opt.solver, opt.emit.is_some(), None, opt.quick) {
-        Ok(sv) => sv,
+        Ok(mut sv) => {
+            if opt.quick.is_none() {
+                let _ = sv.session_timeout(SESSION_MS);
+            }
+            sv
+        }
         Err(e) => {
             o.message = e;
             return None;
@@ -115,6 +130,7 @@ fn smt_arr_run(s: &Setup, opt: &Options, o: &mut Outcome, narrow: bool) -> Optio
         zeros: HashMap::new(),
         narrow,
         narrowable: false,
+        unroll_left: MAX_UNROLLED_OPS,
     };
     let r = z.run();
     if let (Some(dir), Some(log)) = (&opt.emit, z.sv.log.as_ref()) {
@@ -295,7 +311,24 @@ impl<'a> Arr<'a> {
         }
         let x = self.pos(p);
         let goal = self.in_frame(&x);
-        let label = if p.base == self.p0 { self.s.label(p.off) } else { "a cell".to_string() };
+        let label = if p.base == self.p0 {
+            self.s.label(p.off)
+        } else {
+            // Where the pointer may be: ask the solver for one such place, to name it.
+            let off = format!("(bvsub {x} {})", self.p0);
+            match self.sv.check(&self.hyps, &goal, &[off]).map_err(|e| self.io(e))? {
+                Answer::Valid => {
+                    self.vcs += 1;
+                    return Ok(());
+                }
+                Answer::Counter(v) if !v.is_empty() => {
+                    let half = 1i128 << (self.ew - 1);
+                    let o = if v[0] >= half { v[0] - 2 * half } else { v[0] };
+                    self.s.label(o as i64)
+                }
+                _ => "a cell".to_string(),
+            }
+        };
         self.vc(&goal, format!("{what} {label}, which the contract may not name (add it to the requires, or to modifies)"), at, st)
     }
 
@@ -628,7 +661,21 @@ impl<'a> Arr<'a> {
             let g = self.cond(c, &st, at, true)?;
             self.vc(&g, format!("the ensures may fail: `{}`", c.text), at, &st)?;
         }
-        if s.modifies.is_some() || !s.mod_spans.is_empty() {
+        if let (Some(m), true, true) = (&self.mod_pts, self.mod_spans.is_empty(), self.spans.is_empty()) {
+            // A fixed list of cells: check each one the contract keeps, no quantifier.
+            let keep: Vec<i64> = self.pts.iter().copied().filter(|o| !m.contains(o)).collect();
+            if !keep.is_empty() {
+                let parts: Vec<String> = keep
+                    .iter()
+                    .map(|o| {
+                        let x = format!("(bvadd {} {})", self.p0, self.e(*o));
+                        format!("(= (select {} {x}) (select {} {x}))", st.tape, self.t0)
+                    })
+                    .collect();
+                let g = if parts.len() == 1 { parts[0].clone() } else { format!("(and {})", parts.join(" ")) };
+                self.vc(&g, "a cell the contract names but does not list in modifies may change", at, &st)?;
+            }
+        } else if s.modifies.is_some() || !s.mod_spans.is_empty() {
             let i = self.qvar();
             let (inf, inm) = (self.in_frame(&i), self.in_mods(&i));
             let g = format!("(forall (({i} {es})) (=> (and {inf} (not {inm})) (= (select {} {i}) (select {} {i}))))", st.tape, self.t0);
@@ -829,45 +876,76 @@ impl<'a> Arr<'a> {
             self.wr(st, &ptr, bv(0, self.cw))?;
             return Ok(());
         }
-        // A loop that one pass always leaves at 0 is an "if".
-        match self.shape(i + 1, j) {
-            Some((_, 0)) => {}
-            _ => {
-                return Err(unknown(
-                    format!(
-                        "the loop at {}:{} moves the pointer; give it an {{invariant ...}} with `decreases`, right after its `[`",
-                        pos.line, pos.col
-                    ),
-                    pos,
-                ))
-            }
-        }
-        let saved = self.hyps.clone();
+        // Otherwise run the loop pass by pass, each pass guarded by its cell being
+        // non-zero, until the solver shows that the cell is 0: an "if" stops after one
+        // pass, `>+<[>-]>[...]` after one each, a counter set to 48 after 48.
+        self.unroll(i, j, st)
+    }
+
+    fn unroll(&mut self, i: usize, j: usize, st: &mut ASt) -> Result<(), Stop> {
+        let p = self.s.p;
+        let pos = p.ops[i].pos;
+        let body = (j - i - 1).max(1);
+        // Two passes settle an "if" and the if-zero idiom. Beyond that, go on only
+        // when the loop's cell starts at most MAX_PASSES, like a counter set to 48;
+        // a loop that runs as often as an input says needs an invariant instead.
+        let x = self.pos(&st.ptr);
+        let c_entry = format!("(select {} {x})", st.tape);
+        let limit = MAX_PASSES;
         let z = bv(0, self.cw);
-        let taken = format!("(distinct {c0} {z})");
-        self.hyps.push(taken.clone());
-        let mut sb = st.clone();
-        self.exec(i + 1, j, &mut sb)?;
-        if sb.ptr != st.ptr {
-            self.hyps = saved;
-            return Err(unknown(format!("the loop at {}:{} may end in a different place; give it an {{invariant ...}}", pos.line, pos.col), pos));
+        let (a, es) = (self.asort(), self.esort());
+        for k in 0..=limit {
+            let x = self.pos(&st.ptr);
+            let c = format!("(select {} {x})", st.tape);
+            // Passes after the loop has stopped change nothing, so asking whether it has
+            // stopped only after 1, 2, 4, 8, ... passes is enough, and much cheaper.
+            if k.is_power_of_two() || k == limit {
+                let done = self.sv.check(&self.hyps, &format!("(= {c} {z})"), &[]).map_err(|e| self.io(e))?;
+                if matches!(done, Answer::Valid) {
+                    return Ok(());
+                }
+                if k == limit {
+                    break;
+                }
+                if k == 2 {
+                    let g = format!("(bvule {c_entry} {})", bv(MAX_PASSES as i128, self.cw));
+                    let small = self.sv.check(&self.hyps, &g, &[]).map_err(|e| self.io(e))?;
+                    if !matches!(small, Answer::Valid) {
+                        break;
+                    }
+                }
+            }
+            if self.unroll_left < body {
+                break;
+            }
+            self.unroll_left -= body;
+            let c = self.def(c, &self.csort())?;
+            let taken = format!("(distinct {c} {z})");
+            let saved = self.hyps.len();
+            self.hyps.push(taken.clone());
+            let mut sb = st.clone();
+            self.exec(i + 1, j, &mut sb)?;
+            // Facts the pass added (an inner contract's ensures, say) hold when it ran.
+            let added: Vec<String> = self.hyps[saved + 1..].iter().map(|h| format!("(=> {taken} {h})")).collect();
+            self.hyps.truncate(saved);
+            self.hyps.extend(added);
+            st.tape = self.def(format!("(ite {taken} {} {})", sb.tape, st.tape), &a)?;
+            if sb.ptr != st.ptr {
+                let (y, x) = (self.pos(&sb.ptr), self.pos(&st.ptr));
+                let b = self.def(format!("(ite {taken} {y} {x})"), &es)?;
+                st.ptr = Pt { base: b, off: 0 };
+            }
+            st.marks.retain(|n, v| sb.marks.get(n) == Some(v));
         }
-        let x = self.pos(&sb.ptr);
-        let once = self.sv.check(&self.hyps, &format!("(= (select {} {x}) {z})", sb.tape), &[]).map_err(|e| self.io(e))?;
-        // Facts the body added (an inner contract's ensures, say) hold when the loop ran.
-        let added: Vec<String> = self.hyps[saved.len() + 1..].iter().map(|h| format!("(=> {taken} {h})")).collect();
-        self.hyps = saved;
-        self.hyps.extend(added);
-        if !matches!(once, Answer::Valid) {
-            return Err(unknown(
-                format!("the loop at {}:{} needs an {{invariant ...}} right after its `[`: prove cannot tell how many times it runs", pos.line, pos.col),
-                pos,
-            ));
-        }
-        let a = self.asort();
-        st.tape = self.def(format!("(ite {taken} {} {})", sb.tape, st.tape), &a)?;
-        st.marks.retain(|n, v| sb.marks.get(n) == Some(v));
-        Ok(())
+        Err(unknown(
+            format!(
+                "the loop at {}:{} needs an {{invariant ...}} right after its `[`{}: prove cannot tell how many times it runs",
+                pos.line,
+                pos.col,
+                if self.shape(i + 1, j).is_some_and(|(_, d)| d != 0) { " with `decreases`" } else { "" }
+            ),
+            pos,
+        ))
     }
 
     /// The state after any number of passes: the cells the body may write get unknown

@@ -498,7 +498,10 @@ fn prove_finds_counterexamples_and_frame_violations() {
     assert_eq!(code, 4, "{v}");
     let c = &v["contracts"][0];
     assert_eq!(c["status"], "failed");
-    assert_eq!(c["failing_cases"], 255);
+    // The solver finds it first now (it follows the loop pass by pass); running every
+    // input finds 255 failing cases.
+    let (w, _) = json(&["prove", &f, "--method", "exhaustive"]);
+    assert_eq!(w["contracts"][0]["failing_cases"], 255);
     let d = c["inputs"].as_array().unwrap().iter().find(|x| x["name"] == "d").unwrap();
     assert_eq!(d["value"], 1);
     // Without @D+6 in the requires, the routine reads a cell the contract does not name.
@@ -506,7 +509,8 @@ fn prove_finds_counterexamples_and_frame_violations() {
     let g = temp("divmod6.bf", &src);
     let (v, code) = json(&["prove", &g]);
     assert_eq!(code, 4, "{v}");
-    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("touches @D+6, which the contract does not name"), "{v}");
+    let m = v["contracts"][0]["message"].as_str().unwrap();
+    assert!(m.contains("@D+6, which the contract") && m.contains("not name"), "{v}");
 }
 
 #[test]
@@ -674,4 +678,54 @@ fn exhaustive_with_marks_set_outside_the_contract() {
     let f = temp("slot.bf", "{mark W}\n>\n{requires mark C @C+1=0 modifies @C:C+1}\n[{invariant p=C @C+1+@C=old(@C)}->+<]\n{ensures p=C @C=0 @C+1=old(@C)}\n<{p=W}\n");
     let (v, code) = json(&["prove", &f, "--method", "exhaustive"]);
     assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+fn prove_reuses_identical_contracts_and_follows_short_loops() {
+    if !have_solver() {
+        eprintln!("skipped: z3 is not installed");
+        return;
+    }
+    // The same routine written twice is proved once.
+    let routine = "{requires mark X @X+1:X+3=0 modifies @X+1:X+3}\n>+<[>-]>[->>+<]<<\n{ensures p=X @X+3=(old(@X)=0) @X+1:X+2=0}\n";
+    let f = temp("twice.bf", &format!("{routine}>>>>\n{routine}"));
+    let (v, code) = json(&["prove", &f, "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
+    let msgs: Vec<&str> = v["contracts"].as_array().unwrap().iter().map(|c| c["message"].as_str().unwrap()).collect();
+    assert!(msgs.iter().any(|m| m.starts_with("the same code and contract as")), "{v}");
+    // The if-zero idiom needs no invariant: both of its loops stop after one pass.
+    let g = temp("ifzero.bf", routine);
+    let (v, code) = json(&["prove", &g, "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
+    // Nor does a counter set to a small number.
+    let h = temp("counter.bf", "{requires mark C @C+1=0 modifies @C:C+1}\n>++++++++[-<------>]<\n{ensures p=C @C=(old(@C)+208)%256 @C+1=0}\n");
+    let (v, code) = json(&["prove", &h, "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
+    // A wrong claim about such a loop still fails.
+    let k = temp("counter-bad.bf", "{requires mark C @C+1=0 modifies @C:C+1}\n>++++++++[-<------>]<\n{ensures p=C @C=(old(@C)+200)%256}\n");
+    let (v, code) = json(&["prove", &k, "--method", "smt"]);
+    assert_eq!(code, 4, "{v}");
+    // A loop that runs as often as an input says still asks for an invariant.
+    let m = temp("count-input.bf", "{requires mark C @C+1=0 modifies @C:C+1}\n[->+<]>[-<+>]<[->+<]\n{ensures p=C @C=0 @C+1=old(@C)}\n");
+    let (v, code) = json(&["prove", &m, "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
+    let n = temp("count-input2.bf", "{requires mark C @C+1:C+2=0 modifies @C:C+2}\n[->>+<[-]<]\n{ensures p=C @C=0 @C+2=old(@C)}\n");
+    let (v, code) = json(&["prove", &n, "--method", "smt"]);
+    assert_eq!(code, 6, "{v}");
+}
+
+#[test]
+fn compiled_contracts_still_report_failures() {
+    // Contracts now take the fast evaluator; a broken one must still be caught.
+    let f = temp("rt.bf", "{requires mark C @C+1=0 modifies @C}\n[->+<]\n{ensures p=C @C=0}\n");
+    let (v, code) = json(&["run", &f, "--tape", "3,0"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("modifies"), "{v}");
+    let g = temp("rt-ok.bf", "{requires mark C @C+1=0 modifies @C:C+1}\n[->+<]\n{ensures p=C @C=0 @C+1=old(@C)}\n");
+    let (v, code) = json(&["run", &g, "--tape", "3,0"]);
+    assert_eq!(code, 0, "{v}");
+    let h = temp("rt-bad.bf", "{requires mark C @C+1=0 modifies @C:C+1}\n[->+<]\n{ensures p=C @C=0 @C+1=old(@C)+1}\n");
+    let (v, code) = json(&["run", &h, "--tape", "3,0"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("@C+1=old(@C)+1"), "{v}");
 }

@@ -263,7 +263,12 @@ With `smt`, each loop is handled in one of three ways:
 
 - clear, move and multiply loops (`[-]`, `[->+<]`, `[->++>+<<]`) are summarized
   without help;
-- a loop that one pass always leaves at 0, like `[-[-<<+>>]]`, is treated as an `if`;
+- a loop without an invariant that stops after a few passes is followed pass by pass,
+  each pass taken only when its cell is non-zero. That covers an `if` like
+  `[-[-<<+>>]]`, the if-zero idiom `>+<[>-]>[- ... >]<<` (both of its loops stop after
+  one pass), and a counter set to a small number, like `>+*48[- ... ]`: prove follows
+  up to 2 passes of any loop, and up to 64 when the loop's cell is at most 64 where the
+  loop starts;
 - any other loop needs an `{invariant ...}`. prove then shows that it holds when the
   loop is reached, that one pass keeps it, and that the loop's cell (or `decreases`)
   goes down. After the loop it knows only the invariant and that the cell is 0.
@@ -349,6 +354,15 @@ digits.bf:15:1 {requires p=D+4 @D+5=0 @D+6=10 @D+7:D+10=0 @D+4<=25 modifies @D+4
   `--line N`, prove also proves the contracts that one uses; if one is not proved, the
   outer one is reported as not proved.
 - `exhaustive` runs the inner code as it is, checking the inner contract on the way.
+
+BF has no functions, so a routine used twice is written twice. prove notices when a
+contract has exactly the same code and annotations as one it has already proved in
+the file, and reuses that result instead of proving it again:
+
+```
+sort.bf:22:5 {requires mark C @C+2:C+5=0 modifies @C:C+5}
+  proved: the same code and contract as 499:5, proved there (0ms)
+```
 
 `next0` assumes what holds on a real tape: there is always a zero cell further right,
 because cells past the ones in use are 0. The cells on the way must still be ones the
