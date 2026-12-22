@@ -267,7 +267,18 @@ def page():
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bfdev</title>
 <meta name="claude:search" content="The home page of bfdev, a command-line development environment for writing, checking, testing and debugging Brainf*ck programs directly. A dark developer-tool landing page with terminal windows showing real output, a feature tour, a chart of example program sizes and a quick start.">
-<meta name="description" content="bfdev: a development environment for writing serious programs directly in Brainf*ck. Static checks, assertions, tests, a debugger and a fast interpreter, built for AI agents and people.">
+<meta name="description" content="A development environment for writing real programs directly in Brainf*ck: static checks, assertions, tests, a debugger, a fast interpreter, and proofs that routines work for every input. Built for AI agents and people.">
+<link rel="canonical" href="https://uhyo.github.io/bfdev/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="bfdev">
+<meta property="og:title" content="bfdev: write real programs in Brainf*ck, and prove they work">
+<meta property="og:description" content="A development environment for writing real programs directly in Brainf*ck: static checks, assertions, tests, a debugger, a fast interpreter, and proofs that routines work for every input. Built for AI agents and people.">
+<meta property="og:url" content="https://uhyo.github.io/bfdev/">
+<meta property="og:image" content="https://uhyo.github.io/bfdev/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="bfdev: Write real programs in Brainf*ck. Prove they work. With the eight BF commands drawn as tiles.">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Crect width='30' height='30' rx='7' fill='%23ff7158'/%3E%3Cpath d='M10 8H7v14h3M20 8h3v14h-3M15 11v8M11 15h8' fill='none' stroke='%231a0a06' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
