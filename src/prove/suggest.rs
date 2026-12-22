@@ -14,7 +14,7 @@
 //!
 //! Only loops that end where they started are handled.
 
-use super::{domains, exhaustive_with, smt_any, Options, Outcome, Setup};
+use super::{domains, smt_any, Options, Outcome, Setup};
 use crate::machine::{Config, Machine};
 use crate::source::{AnnKind, Cmd, OpKind, Program};
 use serde::Serialize;
@@ -172,41 +172,42 @@ fn one_loop(p: &Program, src: &str, ci: usize, open: usize, s: &Setup, cfg: &Con
     let pos = p.ops[open].pos;
     let mut sg = Suggestion { line: pos.line, col: pos.col, contract_line: req.pos.line, status: "not found", invariant: None, message: String::new(), millis: 0 };
     let close = p.jump[open] as usize;
-    if !balanced(p, open, close) {
-        sg.status = "skipped";
-        sg.message = "the loop moves the pointer, which suggest does not handle yet".into();
-        return (sg, None);
-    }
-    if !s.spans.is_empty() || !s.mod_spans.is_empty() {
-        sg.status = "skipped";
-        sg.message = "the contract names a range whose length depends on the input, which suggest does not handle yet".into();
-        return (sg, None);
-    }
     // An invariant already there is replaced; its `decreases` is kept.
     let old_inv = match p.ops.get(open + 1).map(|x| x.kind) {
         Some(OpKind::Assert(a)) if p.annots[a as usize].kind == AnnKind::Invariant => Some(a as usize),
         _ => None,
     };
-    let decreases = old_inv.and_then(|a| {
+    let mut decreases = old_inv.and_then(|a| {
         let t = &p.annots[a].text;
         t.find("decreases").map(|k| t[k..].trim().to_string())
     });
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(timeout);
 
-    // 1. Sample runs: the frame cells each time the loop condition is tested.
+    // 1. Sample runs: the cells around the contract each time the loop condition
+    // is tested.
     let offs: Vec<i64> = s.frame.keys().copied().collect();
-    let samples = sample_inputs(s, &offs);
-    let rows = record(p, s, &offs, &samples, open, close);
-    if rows.is_empty() {
+    let win = Window::new(&offs);
+    let samples = sample_inputs(s, &offs, &win, &p.annots[c.requires as usize].text);
+    let wrows = record(p, s, &win, &samples, open, close);
+    if wrows.is_empty() {
         sg.message = "no sampled input reached the loop".into();
         return (sg, None);
     }
+    let rows: Vec<Row> = wrows.iter().map(|r| Row { ptr: r.ptr, now: offs.iter().map(|&o| r.now[win.ix(o)]).collect(), old: offs.iter().map(|&o| r.old[win.ix(o)]).collect() }).collect();
     let label = |o: i64| -> String {
         let l = s.frame[&o].clone();
         // `@F+3` reads as @F plus 3 inside a sum: write `@(F+3)`.
         if l.starts_with('@') && l[1..].contains(['+', '-']) { format!("@({})", &l[1..]) } else { l }
     };
-    let learned = learn(s, &offs, &rows, &label);
+    let mut learned = learn(s, &offs, &rows, &label);
+    let moving = wrows.iter().any(|r| r.ptr != wrows[0].ptr) || !s.spans.is_empty();
+    if moving {
+        let (facts, dec) = learn_moving(s, &offs, &win, &wrows, &label);
+        learned.extend(facts);
+        if decreases.is_none() {
+            decreases = dec;
+        }
+    }
     let templates = templates(p, c.ensures as usize, s, &offs, &label);
     let valid = |x: &String| crate::source::parse_cond(x).is_ok();
     let learned: Vec<String> = dedup(learned.into_iter().filter(valid).collect());
@@ -224,7 +225,7 @@ fn one_loop(p: &Program, src: &str, ci: usize, open: usize, s: &Setup, cfg: &Con
         if cands.is_empty() || Instant::now() > deadline {
             continue;
         }
-        match houdini(p, src, ci, open, old_inv, decreases.as_deref(), cands, &samples, cfg, opt, deadline) {
+        match houdini(p, src, ci, open, old_inv, decreases.as_deref(), cands, &samples, &win, cfg, opt, deadline) {
             Ok(cs) => {
                 found = Some(cs);
                 break;
@@ -268,76 +269,86 @@ fn one_loop(p: &Program, src: &str, ci: usize, open: usize, s: &Setup, cfg: &Con
     (sg, Some(next))
 }
 
-/// Whether every pass of the loop ends where it started. A contract inside counts
-/// as ending where it started when its ensures says `p=` its own mark.
-fn balanced(p: &Program, open: usize, close: usize) -> bool {
-    let mut off = 0i64;
-    let mut stack = Vec::new();
-    let mut i = open;
-    while i <= close {
-        match p.ops[i].kind {
-            OpKind::Assert(a) => {
-                if let Some(inner) = p.contracts.iter().find(|x| x.requires == a) {
-                    let req = &p.annots[inner.requires as usize];
-                    let ens = &p.annots[inner.ensures as usize];
-                    // It ends where it started when its ensures says `p=` the mark it
-                    // sets, or the same `p=...` as its requires.
-                    let mark = req.marks.first().map(|(m, _)| format!("p={m}"));
-                    let starts: Vec<&str> = req.conds.iter().map(|c| c.text.as_str()).filter(|t| t.starts_with("p=")).chain(mark.as_deref()).collect();
-                    let back = ens.conds.iter().any(|c| starts.contains(&c.text.as_str()));
-                    if !back {
-                        return false;
-                    }
-                    i = inner.end + 1;
-                    continue;
-                }
-            }
-            OpKind::Cmd(Cmd::Left) => off -= 1,
-            OpKind::Cmd(Cmd::Right) => off += 1,
-            OpKind::Cmd(Cmd::Open) => stack.push(off),
-            OpKind::Cmd(Cmd::Close) => {
-                if stack.pop() != Some(off) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    stack.is_empty()
-}
-
 fn dedup(v: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     v.into_iter().filter(|x| seen.insert(x.clone())).collect()
 }
 
+/// The cells sampled around a contract: its frame, and room on both sides for
+/// strings and moving loops (offsets from the contract's start).
+struct Window {
+    lo: i64,
+    hi: i64,
+}
+impl Window {
+    fn new(offs: &[i64]) -> Window {
+        let lo = offs.first().copied().unwrap_or(0).min(0) - 8;
+        let hi = offs.last().copied().unwrap_or(0).max(0) + 24;
+        Window { lo, hi }
+    }
+    fn len(&self) -> usize {
+        (self.hi - self.lo + 1) as usize
+    }
+    fn ix(&self, off: i64) -> usize {
+        (off - self.lo) as usize
+    }
+}
+
 /// Inputs that satisfy the requires: random values in each cell's range, with the
-/// ends of the range often.
-fn sample_inputs(s: &Setup, offs: &[i64]) -> Vec<Vec<i64>> {
+/// ends of the range often. For a contract over a string (a range up to next0),
+/// a string of random length is written from the start, with characters drawn
+/// near the numbers in the requires.
+fn sample_inputs(s: &Setup, offs: &[i64], win: &Window, req_text: &str) -> Vec<Vec<i64>> {
     let (doms, _) = domains(s);
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut out: Vec<Vec<i64>> = Vec::new();
     let mut m = machine(s);
     let base = s.abs.unwrap_or(0);
-    for _ in 0..SAMPLES * 50 {
+    // Characters for strings: near the numbers the requires mentions.
+    let mut nums: Vec<i64> = req_text
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter_map(|t| t.parse::<i64>().ok())
+        .filter(|&n| n > 0 && n <= s.cfg.mask() as i64)
+        .collect();
+    nums.sort();
+    nums.dedup();
+    let strings = !s.spans.is_empty() || !s.mod_spans.is_empty();
+    for _ in 0..SAMPLES * 60 {
         if out.len() >= SAMPLES {
             break;
         }
-        let v: Vec<i64> = doms
-            .iter()
-            .map(|&(lo, hi)| match rng.next() % 8 {
+        let mut v = vec![0i64; win.len()];
+        if strings {
+            let len = rng.range(0, 10);
+            for k in 0..len {
+                let ch = if nums.len() >= 2 && rng.next() % 4 != 0 {
+                    let i = rng.range(0, nums.len() as i64 - 2) as usize;
+                    rng.range(nums[i], nums[i + 1])
+                } else if !nums.is_empty() && rng.next() % 2 == 0 {
+                    nums[rng.range(0, nums.len() as i64 - 1) as usize]
+                } else {
+                    rng.range(1, s.cfg.mask() as i64)
+                };
+                v[win.ix(k)] = ch;
+            }
+        }
+        for (k, &(lo, hi)) in doms.iter().enumerate() {
+            let o = offs[k];
+            if strings && !s.pinned.contains_key(&o) && !s.bounds.contains_key(&o) {
+                continue;
+            }
+            v[win.ix(o)] = match rng.next() % 8 {
                 0 => lo,
                 1 => hi,
                 2 => (lo + 1).min(hi),
                 3 => rng.range(lo, lo.saturating_add(15).min(hi)),
                 _ => rng.range(lo, hi),
-            })
-            .collect();
+            };
+        }
         if out.contains(&v) {
             continue;
         }
-        fresh(&mut m, s, offs, &v, base);
+        fresh(&mut m, s, win, &v, base);
         if m.apply_annotation(s.req).is_ok() {
             out.push(v);
         }
@@ -357,13 +368,12 @@ fn machine(s: &Setup) -> Machine {
     m
 }
 
-fn fresh(m: &mut Machine, s: &Setup, offs: &[i64], v: &[i64], base: i64) {
-    let (lo, hi) = (offs.first().copied().unwrap_or(0), offs.last().copied().unwrap_or(0));
-    for i in (base + lo.min(0) - 16)..=(base + hi.max(0) + 16) {
+fn fresh(m: &mut Machine, s: &Setup, win: &Window, v: &[i64], base: i64) {
+    for i in (base + win.lo - 16)..=(base + win.hi + 16) {
         let _ = m.poke(i, 0);
     }
-    for (k, &off) in offs.iter().enumerate() {
-        let _ = m.poke(base + off, v[k] as u32);
+    for (k, &x) in v.iter().enumerate() {
+        let _ = m.poke(base + win.lo + k as i64, x as u32);
     }
     m.place(base);
     m.marks.unset_all();
@@ -377,12 +387,20 @@ fn fresh(m: &mut Machine, s: &Setup, offs: &[i64], v: &[i64], base: i64) {
     m.watch = None;
 }
 
-fn record(p: &Program, s: &Setup, offs: &[i64], samples: &[Vec<i64>], open: usize, close: usize) -> Vec<Row> {
+/// One sampled state at the loop head, over the whole window.
+struct WRow {
+    sample: usize,
+    ptr: i64,
+    now: Vec<i64>,
+    old: Vec<i64>,
+}
+
+fn record(p: &Program, s: &Setup, win: &Window, samples: &[Vec<i64>], open: usize, close: usize) -> Vec<WRow> {
     let mut m = machine(s);
     let base = s.abs.unwrap_or(0);
     let mut rows = Vec::new();
-    for v in samples {
-        fresh(&mut m, s, offs, v, base);
+    for (si, v) in samples.iter().enumerate() {
+        fresh(&mut m, s, win, v, base);
         if m.apply_annotation(s.req).is_err() {
             continue;
         }
@@ -391,7 +409,8 @@ fn record(p: &Program, s: &Setup, offs: &[i64], samples: &[Vec<i64>], open: usiz
         let mut ok = true;
         while pc < s.c.end {
             if pc == open || pc == close {
-                seen.push(Row { ptr: m.ptr() - base, now: offs.iter().map(|o| m.at(base + o) as i64).collect(), old: v.clone() });
+                let now = (win.lo..=win.hi).map(|o| m.at(base + o) as i64).collect();
+                seen.push(WRow { sample: si, ptr: m.ptr() - base, now, old: v.clone() });
             }
             if crate::step::step(p, &mut m, &mut pc).is_err() || m.steps > 2_000_000 {
                 ok = false;
@@ -408,6 +427,144 @@ fn record(p: &Program, s: &Setup, offs: &[i64], samples: &[Vec<i64>], open: usiz
         rows = rows.into_iter().enumerate().filter(|(i, _)| i % k == 0).map(|(_, r)| r).collect();
     }
     rows
+}
+
+/// Run one sample with the program as it is; the fault, if any.
+fn run_one(p: &Program, s: &Setup, win: &Window, v: &[i64]) -> Option<String> {
+    let mut m = machine(s);
+    let base = s.abs.unwrap_or(0);
+    fresh(&mut m, s, win, v, base);
+    if m.apply_annotation(s.req).is_err() {
+        return None;
+    }
+    let mut pc = s.c.start + 1;
+    while pc < s.c.end {
+        if let Err(f) = crate::step::step(p, &mut m, &mut pc) {
+            return Some(super::fault_text(&f));
+        }
+        if m.steps > 2_000_000 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Facts for a loop that moves the pointer: where the pointer is (between the
+/// start and the end of the string), which cells around it or behind it are 0,
+/// what the rest of the string still satisfies, and, when the pointer only takes
+/// a few places, what holds at each. Also a `decreases`.
+fn learn_moving(s: &Setup, offs: &[i64], win: &Window, rows: &[WRow], label: &dyn Fn(i64) -> String) -> (Vec<String>, Option<String>) {
+    let mut out = Vec::new();
+    let Some(mark) = s.marks.iter().find(|(_, o)| **o == 0).map(|(m, _)| m.clone()) else {
+        return (out, None);
+    };
+    let at = |k: i64| if k == 0 { mark.clone() } else { format!("{mark}{k:+}") };
+    let ps: Vec<i64> = rows.iter().map(|r| r.ptr).collect();
+    let (pmin, pmax) = (*ps.iter().min().unwrap(), *ps.iter().max().unwrap());
+    // next0 of the start, on the tape as it was: where the string ends.
+    let end: Vec<Option<i64>> = rows.iter().map(|r| (0..=win.hi).find(|&o| r.old[win.ix(o)] == 0)).collect();
+    let have_end = end.iter().all(|e| e.is_some());
+    let endv: Vec<i64> = end.iter().map(|e| e.unwrap_or(0)).collect();
+    let e_txt = format!("old(next0({mark}))");
+    out.push(format!("p>={}", at(pmin)));
+    let mut dec = None;
+    let rising = rows.windows(2).all(|w| w[0].sample != w[1].sample || w[1].ptr > w[0].ptr);
+    let falling = rows.windows(2).all(|w| w[0].sample != w[1].sample || w[1].ptr < w[0].ptr);
+    if have_end {
+        let d = (0..rows.len()).map(|i| ps[i] - endv[i]).max().unwrap();
+        let bound = if d == 0 { e_txt.clone() } else { format!("{e_txt}{d:+}") };
+        out.push(format!("p<={bound}"));
+        if rising {
+            dec = Some(format!("decreases {bound}-p"));
+        }
+        if (0..rows.len()).all(|i| rows[i].now[win.ix(endv[i])] == 0) {
+            out.push(format!("@({e_txt})=0"));
+        }
+    }
+    out.push(format!("p<={}", at(pmax)));
+    if dec.is_none() && rising {
+        dec = Some(format!("decreases {}-p", at(pmax)));
+    }
+    if dec.is_none() && falling {
+        dec = Some(format!("decreases p-({})", at(pmin)));
+    }
+    // Only cells the contract names may be read: its frame, and for a string the
+    // cells from the start to the end of the string.
+    let strings = !s.spans.is_empty() || !s.mod_spans.is_empty();
+    let cell = |r: &WRow, o: i64| -> Option<i64> {
+        let named = offs.contains(&o) || (strings && o >= 0 && (0..=win.hi).find(|&e| r.old[win.ix(e)] == 0).is_some_and(|e| o <= e));
+        (named && o >= win.lo && o <= win.hi).then(|| r.now[win.ix(o)])
+    };
+    // Zero cells from a fixed place up to near the pointer: @S+a:p+b=0.
+    for b in -8i64..=0 {
+        let best = (-8i64..=4).find(|&a| {
+            rows.iter().all(|r| ((a)..=(r.ptr + b)).all(|o| cell(r, o) == Some(0))) && rows.iter().any(|r| a <= r.ptr + b)
+        });
+        if let Some(a) = best {
+            out.push(if b == 0 { format!("@{}:p=0", at(a)) } else { format!("@{}:p{b:+}=0", at(a)) });
+        }
+    }
+    // Cells at a fixed distance from the pointer.
+    for k in -8i64..=8 {
+        let vals: Vec<Option<i64>> = rows.iter().map(|r| cell(r, r.ptr + k)).collect();
+        if vals.iter().any(|v| v.is_none()) {
+            continue;
+        }
+        let vals: Vec<i64> = vals.into_iter().flatten().collect();
+        let name = if k == 0 { "@p".to_string() } else { format!("@(p{k:+})") };
+        if vals.iter().all(|&v| v == vals[0]) {
+            out.push(format!("{name}={}", vals[0]));
+        } else if vals.iter().all(|&v| v <= 1) {
+            out.push(format!("{name}<=1"));
+        }
+    }
+    // The rest of the string, from the pointer on, keeps the bounds it started with.
+    if have_end {
+        for k in -1i64..=1 {
+            let rest: Vec<Vec<i64>> = (0..rows.len()).map(|i| (rows[i].ptr + k..endv[i]).filter_map(|o| cell(&rows[i], o)).collect()).collect();
+            if rest.iter().all(|v| v.is_empty()) {
+                continue;
+            }
+            let all: Vec<i64> = rest.iter().flatten().copied().collect();
+            let (lo, hi) = (*all.iter().min().unwrap(), *all.iter().max().unwrap());
+            let from = if k == 0 { "p".to_string() } else { format!("p{k:+}") };
+            if lo > 0 {
+                out.push(format!("@{from}:{e_txt}-1>={lo}"));
+                out.push(format!("@{from}:{e_txt}-1!=0"));
+            }
+            if hi < s.cfg.mask() as i64 {
+                out.push(format!("@{from}:{e_txt}-1<={hi}"));
+            }
+        }
+    }
+    // A few places only: what holds at each.
+    let mut places: Vec<i64> = ps.clone();
+    places.sort();
+    places.dedup();
+    if places.len() > 1 && places.len() <= 3 {
+        let sum: Vec<String> = places.iter().map(|&v| format!("(p={})", at(v))).collect();
+        out.push(format!("{}=1", sum.join("+")));
+        for &v in &places {
+            let g = format!("(p={})", at(v));
+            let these: Vec<&WRow> = rows.iter().filter(|r| r.ptr == v).collect();
+            for &o in offs {
+                let l = label(o);
+                let now: Vec<i64> = these.iter().map(|r| r.now[win.ix(o)]).collect();
+                let old: Vec<i64> = these.iter().map(|r| r.old[win.ix(o)]).collect();
+                if now.iter().all(|&x| x == now[0]) {
+                    out.push(format!("{g}<=({l}={})", now[0]));
+                } else if now == old {
+                    out.push(format!("{g}<=({l}=old({l}))"));
+                }
+                if old.iter().all(|&x| x != 0) {
+                    out.push(format!("{g}<=(old({l})!=0)"));
+                } else if old.iter().all(|&x| x == 0) {
+                    out.push(format!("{g}<=(old({l})=0)"));
+                }
+            }
+        }
+    }
+    (out, dec)
 }
 
 struct Var {
@@ -704,6 +861,7 @@ fn houdini(
     decreases: Option<&str>,
     mut cs: Vec<String>,
     samples: &[Vec<i64>],
+    win: &Window,
     cfg: &Config,
     opt: &Options,
     deadline: Instant,
@@ -721,12 +879,8 @@ fn houdini(
                 return Err("a candidate did not parse".into());
             }
             let Ok(s) = Setup::new(&q, &q.contracts[ci], cfg) else { return Err("the contract changed shape".into()) };
-            let mut o = outcome(&q, ci);
-            let one = Options { timeout: 10.0, ..opt.clone() };
-            if exhaustive_with(&s, &one, &mut o, Some(v.clone())).is_err() || o.status != "failed" {
-                break;
-            }
-            match named(&o.message, "assertion {invariant").and_then(|_| named(&o.message[o.message.find("failed:").unwrap_or(0)..], "failed:")) {
+            let Some(msg) = run_one(&q, &s, win, v) else { break };
+            match named(&msg, "assertion {invariant").and_then(|_| named(&msg[msg.find("failed:").unwrap_or(0)..], "failed:")) {
                 Some(x) if cs.iter().any(|y| y == x) => {
                     let x = x.to_string();
                     cs.retain(|y| *y != x);

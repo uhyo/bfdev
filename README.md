@@ -434,9 +434,18 @@ borrow flag.
 
 `--line N` limits it to the contract whose `requires` is on that line, or to the loop
 whose `[` is (then an invariant already there is replaced, and its `decreases` is
-kept). `--timeout` is seconds per loop (default 300). Loops that move the pointer,
-and contracts with ranges whose length depends on the input, are not handled yet.
-Exit code 0 when every loop got an invariant, 6 otherwise.
+kept). `--timeout` is seconds per loop (default 300). Exit code 0 when every loop
+got an invariant, 6 otherwise.
+
+For a loop that moves the pointer, the samples are strings of random length (with
+characters near the numbers in the `requires`) when the contract names a range up
+to `next0`, and the candidates also say where the pointer is
+(`p<=old(next0(S))`), which cells behind it are 0 (`@S:p-1=0`), which cells at a
+fixed distance from it hold what (`@(p-5)<=1`), what the rest of the string still
+satisfies (`@p:old(next0(S))-1<=57`), and, when the pointer only takes a few places,
+what holds at each (`(p=B)<=(@(B+1)=1)`); a `decreases` comes from how the pointer
+moves. These take longer (from under a minute to several), because the solver's
+conditions for such loops are harder.
 
 ## Commands
 
