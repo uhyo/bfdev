@@ -30,6 +30,7 @@ pub enum Method {
     Smt,
 }
 
+#[derive(Clone)]
 pub struct Options {
     pub method: Method,
     /// Largest number of inputs the exhaustive method will try.
@@ -42,6 +43,9 @@ pub struct Options {
     pub emit: Option<std::path::PathBuf>,
     /// Wall-clock limit for the exhaustive method on one contract, in seconds.
     pub timeout: f64,
+    /// A short look with the solver (milliseconds per condition, no retries), when
+    /// running every input is the fallback anyway.
+    pub quick: Option<u64>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -541,7 +545,10 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
             });
             let small = !has_inv && input_count(&s).is_some_and(|n| n <= SMALL);
             if opt.method == Method::Auto && !small {
-                smt_any(&s, opt, &mut o);
+                // When every input can be run afterwards, the solver gets a short look.
+                let fits = input_count(&s).is_some_and(|n| n <= opt.max_cases as u128);
+                let quick = Options { quick: if fits { Some(QUICK_MS) } else { None }, ..opt.clone() };
+                smt_any(&s, &quick, &mut o);
                 done = o.status != "unknown";
                 if !done {
                     let why = std::mem::take(&mut o.message);
@@ -549,6 +556,12 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
                     if exhaustive(&s, opt, &mut o).is_ok() {
                         if o.status != "unknown" {
                             o.message = format!("{} (the solver could not decide it: {why})", o.message);
+                        } else if fits {
+                            // Running every input ran out of time too: give the solver its full time.
+                            o.at = None;
+                            o.conditions = None;
+                            o.uses.clear();
+                            smt_any(&s, opt, &mut o);
                         }
                         done = true;
                     } else {
@@ -605,6 +618,8 @@ fn group(n: u128) -> String {
 
 /// Contracts with at most this many inputs are run input by input before the solver is tried.
 const SMALL: u128 = 4096;
+/// Milliseconds per condition for the solver's short look.
+const QUICK_MS: u64 = 3000;
 
 /// The values each frame cell may take, and how many inputs that makes.
 fn domains(s: &Setup) -> (Vec<(i64, i64)>, u128) {
@@ -839,7 +854,7 @@ enum Answer {
 }
 
 impl Solver {
-    fn start(cmd: &str, log: bool, logic: Option<&str>) -> Result<Solver, String> {
+    fn start(cmd: &str, log: bool, logic: Option<&str>, quick: Option<u64>) -> Result<Solver, String> {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         let (prog, args) = parts.split_first().ok_or("empty --solver command")?;
         let mut child = Command::new(prog)
@@ -855,6 +870,10 @@ impl Solver {
         s.send("(set-option :produce-models true)")?;
         if let Some(l) = logic {
             s.send(&format!("(set-logic {l})"))?;
+        }
+        if let Some(ms) = quick {
+            s.send(&format!("(set-option :timeout {ms})"))?;
+            s.retry = false;
         }
         Ok(s)
     }
@@ -1116,7 +1135,7 @@ fn smt_any(s: &Setup, opt: &Options, o: &mut Outcome) {
 
 fn smt(s: &Setup, opt: &Options, o: &mut Outcome) {
     o.method = "smt";
-    let sv = match Solver::start(&opt.solver, opt.emit.is_some(), Some("QF_BV")) {
+    let sv = match Solver::start(&opt.solver, opt.emit.is_some(), Some("QF_BV"), opt.quick) {
         // When this method gives up, the array method tries next; no retry here.
         Ok(mut sv) => {
             sv.retry = false;

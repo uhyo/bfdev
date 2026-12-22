@@ -242,7 +242,8 @@ There are two methods. `--method auto` (the default) picks one per contract.
 inside it with `exhaustive`. Every other contract goes to `smt` first, which is
 usually far faster; if `smt` cannot decide, `auto` falls back to `exhaustive` when the
 inputs fit in `--max-cases` (default 1,048,576), and the message says what the solver
-could not decide.
+could not decide. When that fallback is possible, the solver only gets a short look
+(3 seconds per condition) before it.
 
 z3 gets 20 seconds per condition (`--smt-timeout`). A condition it gives up on is
 tried once more in a fresh solver, racing two configurations, since a long session

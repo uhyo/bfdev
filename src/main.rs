@@ -1127,6 +1127,7 @@ fn main() {
                 solver: solver.clone().or_else(|| std::env::var("BFDEV_SOLVER").ok()).unwrap_or_else(|| format!("z3 -in -t:{}", (*smt_timeout * 1000.0).max(1.0) as u64)),
                 emit: emit_smt.clone(),
                 timeout: *timeout,
+                quick: None,
             };
             cmd_prove(files, method, *line, opt, &sem, j)
         }

@@ -76,7 +76,7 @@ pub(super) fn smt_arr(s: &Setup, opt: &Options, o: &mut Outcome) {
 /// One run of the array method. Some(true) when a moving loop could be narrowed.
 fn smt_arr_run(s: &Setup, opt: &Options, o: &mut Outcome, narrow: bool) -> Option<bool> {
     o.method = "smt";
-    let sv = match Solver::start(&opt.solver, opt.emit.is_some(), None) {
+    let sv = match Solver::start(&opt.solver, opt.emit.is_some(), None, opt.quick) {
         Ok(sv) => sv,
         Err(e) => {
             o.message = e;
