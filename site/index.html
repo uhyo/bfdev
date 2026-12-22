@@ -36,8 +36,8 @@ h3{font-size:19px;margin:0 0 8px;font-weight:600}
 .btn.p{background:var(--acc);color:#1a0a06;border-color:var(--acc)}
 .btn:hover{filter:brightness(1.1)}
 .btn:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--sky);outline-offset:2px}
-.glyphs{margin-top:32px;display:flex;gap:6px;flex-wrap:wrap;font:500 20px "Geist Mono",monospace}
-.glyphs span{width:40px;height:40px;display:grid;place-items:center;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.glyphs{margin-top:32px;display:grid;grid-template-columns:repeat(8,minmax(0,40px));gap:6px;container-type:inline-size;font:500 20px "Geist Mono",monospace}
+.glyphs span{aspect-ratio:1;display:grid;place-items:center;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:min(20px,calc((100cqi - 42px)/16))}
 .win{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:0 30px 80px -30px rgba(0,0,0,.7),0 0 0 1px rgba(255,255,255,.02) inset}
 .bar3{display:flex;align-items:center;gap:8px;padding:11px 14px;border-bottom:1px solid var(--line);background:#12161c;font-size:13px;color:var(--dim)}
 .bar3 i{width:11px;height:11px;border-radius:50%;background:#2a313b;display:block}
