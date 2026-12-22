@@ -115,23 +115,47 @@ ANNOTATE_TERM = """$ bfdev annotate decimal.bf
    13 p=?..0| {ensures p=0 @0=0 @1=old(@0) @4=old(@0)/10 @3=old(@0)%10 @2=10-@3}
    14 p=0..4| >>>>                                // p=4: n/10"""
 
-PROVE_SRC = """{layout M: a=0 b=1 prod=2 tmp=3}
-{requires mark M prod=0 tmp=0 modifies a prod}
-[{invariant b=old(b) tmp=0 prod=(old(a)-a)*b%256}
-  >[->+>+<<]          // add b to prod, and copy b to tmp
-  >>[-<<+>>]          // move tmp back to b
-  <<<-                // one pass done
+MAX_SRC = """{layout F: x=0 y=1 r=2 f=3}
+{requires mark F r=0 f=0 modifies x y r f}
+[{invariant r=old(x)-x f=0 y=max(old(y)-r,0)}
+  -                   // x - 1
+  >>+<<               // r + 1
+  >[->>+<<]>>         // move y to f
+  [-[-<<+>>]]         // if f: drop one, move the rest back
+  <<<
 ]
-{ensures p=M a=0 b=old(b) prod=old(a)*old(b)%256 tmp=0}"""
+>[->+<]<              // r + what is left of y
+{ensures p=F x=0 y=0 f=0 r=max(old(x),old(y))}"""
 
-PROVE_TERM = """$ bfdev prove divmod.bf
+MAX_TERM = """$ bfdev prove max.bf
+max.bf:2:1 {requires mark F r=0 f=0 modifies x y r f}
+  proved: an SMT solver showed all 12 conditions for every input (55ms)
+$ bfdev prove max-bad.bf      # the last loop deleted
+max-bad.bf:2:1 {requires mark F r=0 f=0 modifies x y r f}
+  FAILED: the ensures may fail: `y=0`; for example with inputs x=3 y=253 (49ms)
+  at 10:1: {ensures p=F x=0 y=0 f=0 r=max(old(x),old(y))}
+  cells at that point: x=0 y=250 r=3 f=0"""
+
+CLEAR_SRC = """// Clear a zero-terminated string at S, however long it is.
+{requires mark S modifies @S:next0(S)}
+[{invariant p>=S p<=old(next0(S)) @S:p-1=0 decreases old(next0(S))-p}
+  [-]>                // clear this character and step right
+]
+{ensures p=old(next0(S)) @S:p-1=0}"""
+
+CLEAR_TERM = """$ bfdev prove clear.bf
+clear.bf:2:1 {requires mark S modifies @S:next0(S)}
+  proved: an SMT solver showed all 16 conditions for every input (166ms)
+$ bfdev prove clear-bad.bf    # the body steps two cells: [-]>>
+clear-bad.bf:2:1 {requires mark S modifies @S:next0(S)}
+  FAILED: one pass of the loop at 3:1 may break the invariant `p<=old(next0(S))` (127ms)
+  at 3:2: [{invariant p>=S p<=old(next0(S)) @S:p-1=0 decreases old(next0(S))-p}"""
+
+DIVMOD_TERM = """$ bfdev prove divmod.bf
 divmod.bf:9:1 {requires mark D d>=1 @D+1=0 @D+3:D+6=0 modifies @D:D+4}
   FAILED: fails for 255 of 65,280 inputs; first: n=1 d=1:
   touches @D-3, which the contract does not name (add it to the requires, or to modifies) (1.0s)
-  at 10:33: [->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]
-$ bfdev prove multiply.bf
-multiply.bf:8:1 {requires mark M prod=0 tmp=0 modifies a prod}
-  proved: an SMT solver showed all 14 conditions for every input (342ms)"""
+  at 10:33: [->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]"""
 
 TEST_TOML = """# Run one part of factorial.bf on a prepared tape
 [[case]]
@@ -192,22 +216,25 @@ MARK_SRC = """{layout F: second=-2 top=-1 flag=0 digit=+1 tmp=+2}
 ]"""
 
 EXAMPLES = [
-    # name, what, commands, tests, assertions
-    ("life", "Conway's Game of Life on a torus, up to 40×40", 11190, 61, 80),
-    ("stackvm", "an interpreter for a small stack language with loops and variables", 9431, 52, 179),
-    ("pi", "the first 300 digits of π, by a spigot algorithm", 7885, 32, 82),
-    ("primes", "sieve of Eratosthenes up to 2000", 2268, 23, 32),
-    ("wordsort", "sorts up to 40 words in dictionary order", 2213, 22, 49),
-    ("bfi", "a Brainf*ck interpreter written in Brainf*ck", 1132, 21, 4),
-    ("bigadd", "adds two decimal numbers of any length", 1008, 23, 11),
-    ("sortnums", "counting sort of up to 100 numbers", 878, 18, 16),
-    ("infix", "evaluates 2+3*(4-1) with precedence and parentheses", 873, 31, 28),
-    ("factorial", "n! for n ≤ 60, all 82 digits", 744, 17, 31),
-    ("crc32", "CRC-32 of the input, as zlib computes it", 721, 29, 23),
-    ("brackets", "checks that ()[]{}<> are balanced", 662, 17, 18),
-    ("rpn", "a 16-bit RPN calculator", 618, 18, 13),
-    ("decimal", "prints a byte in decimal", 315, 6, 3),
-    ("hello", "prints Hello World!", 106, 1, 2),
+    # name, what, commands, tests, assertions, contracts proved
+    ("life", "Conway's Game of Life on a torus, up to 40×40", 11190, 61, 80, 0),
+    ("stackvm", "an interpreter for a small stack language with loops and variables", 9431, 52, 179, 0),
+    ("pi", "the first 300 digits of π, by a spigot algorithm", 7885, 32, 82, 0),
+    ("gcd16", "GCD of two 16-bit numbers, on a proved 16-bit library", 3004, 34, 77, 44),
+    ("bubblesort", "sorts up to 8 bytes, proved sorted and a permutation of the input", 2906, 19, 215, 81),
+    ("primes", "sieve of Eratosthenes up to 2000", 2268, 23, 32, 0),
+    ("wordsort", "sorts up to 40 words in dictionary order", 2213, 22, 49, 0),
+    ("hexnums", "prints each decimal number of the input in hex", 1220, 23, 28, 12),
+    ("bfi", "a Brainf*ck interpreter written in Brainf*ck", 1132, 21, 4, 0),
+    ("bigadd", "adds two decimal numbers of any length", 1008, 23, 11, 0),
+    ("sortnums", "counting sort of up to 100 numbers", 878, 18, 16, 0),
+    ("infix", "evaluates 2+3*(4-1) with precedence and parentheses", 873, 31, 28, 0),
+    ("factorial", "n! for n ≤ 60, all 82 digits", 744, 17, 31, 0),
+    ("crc32", "CRC-32 of the input, as zlib computes it", 721, 29, 23, 0),
+    ("brackets", "checks that ()[]{}<> are balanced", 662, 17, 18, 0),
+    ("rpn", "a 16-bit RPN calculator", 618, 18, 13, 0),
+    ("decimal", "prints a byte in decimal", 315, 6, 3, 1),
+    ("hello", "prints Hello World!", 106, 1, 2, 0),
 ]
 
 FEATURES = [
@@ -226,11 +253,12 @@ def page():
     ex_max = max(e[2] for e in EXAMPLES)
     ex_rows = "\n".join(
         f'<li><a href="https://github.com/uhyo/bfdev/tree/master/examples/{n}"><b>{n}</b></a>'
-        f'<span class="what">{html.escape(w)}</span>'
+        f'<span class="what">{html.escape(w)}{f" <em class=pv>{k} proved</em>" if k else ""}</span>'
         f'<span class="bar"><i style="width:{max(1.5, c / ex_max * 100):.1f}%"></i></span>'
         f'<span class="num">{c:,}</span><span class="tests">{t} tests</span></li>'
-        for n, w, c, t, a in EXAMPLES
+        for n, w, c, t, a, k in EXAMPLES
     )
+    proved_total = sum(e[5] for e in EXAMPLES) + 9  # + the routines in examples/contracts
     feats = "\n".join(f"<div><h3>{h}</h3><p>{p}</p></div>" for h, p in FEATURES)
     total_tests = 457
     return f"""<!DOCTYPE html>
@@ -295,6 +323,12 @@ h3{{font-size:19px;margin:0 0 8px;font-weight:600}}
 .stats b{{display:block;font-size:clamp(34px,4vw,52px);line-height:1;letter-spacing:-.02em;color:var(--ink)}}
 .stats span{{color:var(--mute);font-size:15px}}
 .note{{color:var(--dim);font-size:13px}}
+.pv{{font-style:normal;font:500 12px "Geist Mono",monospace;color:var(--sea);border:1px solid rgba(95,211,181,.4);border-radius:999px;padding:1px 8px;margin-left:6px;white-space:nowrap}}
+.engines{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;margin-top:clamp(40px,5vw,72px);background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden}}
+.engines div{{background:var(--panel);padding:22px}}
+.engines b{{display:block;font:500 15px "Geist Mono",monospace;color:var(--sea);margin-bottom:6px}}
+.engines p{{margin:0;color:var(--mute);font-size:15px}}
+#verify .stats b{{color:var(--sea)}}
 .alt{{background:#11151b;border-block:1px solid var(--line)}}
 .ex{{list-style:none;margin:28px 0 0;padding:0;display:grid;gap:2px}}
 .ex li{{display:grid;grid-template-columns:110px minmax(0,1.4fr) minmax(0,1fr) 70px 80px;gap:16px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}}
@@ -315,21 +349,21 @@ footer{{border-top:1px solid var(--line);color:var(--dim);font-size:15px}}
 footer .wrap{{display:flex;gap:24px;flex-wrap:wrap;justify-content:space-between}}
 footer a{{color:var(--mute)}}
 @media(max-width:980px){{.hero,.split,.qs{{grid-template-columns:minmax(0,1fr)}}.loop{{grid-template-columns:repeat(3,minmax(0,1fr))}}}}
-@media(max-width:760px){{.feats,.codes,.stats{{grid-template-columns:minmax(0,1fr)}}.ex li{{grid-template-columns:minmax(0,1fr) 70px;row-gap:4px}}.ex .what{{grid-column:1/-1}}.ex .bar{{grid-column:1/-1;order:3}}.ex .tests{{display:none}}nav .links{{margin-left:0}}}}
+@media(max-width:760px){{.feats,.codes,.stats,.engines{{grid-template-columns:minmax(0,1fr)}}.ex li{{grid-template-columns:minmax(0,1fr) 70px;row-gap:4px}}.ex .what{{grid-column:1/-1}}.ex .bar{{grid-column:1/-1;order:3}}.ex .tests{{display:none}}nav .links{{margin-left:0}}}}
 @media(prefers-reduced-motion:reduce){{html{{scroll-behavior:auto}}}}
 </style>
 </head>
 <body>
 <nav><div class="wrap">
   <a class="logo" href="#top" aria-label="bfdev home"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="7" fill="#ff7158"/><path d="M10 8H7v14h3M20 8h3v14h-3" fill="none" stroke="#1a0a06" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 11v8M11 15h8" stroke="#1a0a06" stroke-width="2.4" stroke-linecap="round"/></svg>bfdev</a>
-  <div class="links"><a href="#how">How it works</a><a href="#features">Features</a><a href="#agents">For agents</a><a href="#examples">Examples</a><a href="#start">Quick start</a><a href="https://github.com/uhyo/bfdev">GitHub</a></div>
+  <div class="links"><a href="#how">How it works</a><a href="#verify">Proofs</a><a href="#features">Features</a><a href="#agents">For agents</a><a href="#examples">Examples</a><a href="#start">Quick start</a><a href="https://github.com/uhyo/bfdev">GitHub</a></div>
 </div></nav>
 
 <header class="band" id="top"><div class="wrap hero">
   <div>
-    <h1>Write real programs in Brainf*ck.</h1>
-    <p class="lead">bfdev checks, runs, tests and debugs the BF you write by hand. Name your cells, state what should be true, and let the tool tell you which <code>&gt;</code> was one too many.</p>
-    <div class="btns"><a class="btn p" href="#start">Quick start</a><a class="btn" href="https://github.com/uhyo/bfdev/blob/master/README.md">Read the reference</a></div>
+    <h1>Write real programs in Brainf*ck. Prove they work.</h1>
+    <p class="lead">bfdev checks, runs, tests and debugs the BF you write by hand, and proves its routines correct for every input. Name your cells, state what should be true, and let the tool tell you which <code>&gt;</code> was one too many.</p>
+    <div class="btns"><a class="btn p" href="#start">Quick start</a><a class="btn" href="#verify">See a proof</a><a class="btn" href="https://github.com/uhyo/bfdev/blob/master/README.md">Read the reference</a></div>
     <div class="glyphs" aria-label="The eight commands of Brainf*ck"><span class="ad">+</span><span class="ad">-</span><span class="mv">&lt;</span><span class="mv">&gt;</span><span class="lp">[</span><span class="lp">]</span><span class="io">.</span><span class="io">,</span></div>
   </div>
   <div class="win" role="img" aria-label="A terminal: bfdev check reports a pointer that is one cell off in digits.bf">
@@ -351,7 +385,50 @@ footer a{{color:var(--mute)}}
   </div>
 </div></section>
 
-<section class="band" id="features"><div class="wrap">
+<section class="band" id="verify"><div class="wrap">
+  <p class="kicker">Verification</p>
+  <h2>Proved, not just tested</h2>
+  <p class="lead">A test shows that a routine works for the inputs you tried. A contract says what the routine needs and what it gives back, and <code>bfdev prove</code> shows that it holds for every input the contract allows. When it does not, you get the input that breaks it.</p>
+  <div class="stats">
+    <div><b>{proved_total}</b><span>contracts in the examples, all proved</span></div>
+    <div><b>every input</b><span>not a sample: all byte values, strings of any length</span></div>
+    <div><b>0</b><span>cells touched outside the contract: prove checks that too</span></div>
+  </div>
+  <div class="split" style="margin-top:clamp(40px,5vw,72px)">
+    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>max.bf</span></div><pre>{bf(MAX_SRC)}</pre><pre>{term(MAX_TERM)}</pre></div>
+    <div class="text">
+      <p class="kicker">Contracts</p>
+      <h2>Say what it does, then prove it</h2>
+      <p><code>{{requires ...}}</code> and <code>{{ensures ...}}</code> go around a routine. <code>old(x)</code> is a cell's value on entry, <code>modifies</code> lists what may change, and a loop's <code>{{invariant ...}}</code> says what each pass keeps true.</p>
+      <p>The z3 solver proves this routine for all 65,536 pairs of bytes at once. Delete the last loop and it answers with a counterexample, <code>x=3 y=253</code>, and the cells at the end.</p>
+    </div>
+  </div>
+  <div class="split">
+    <div class="text">
+      <p class="kicker">Loops that move</p>
+      <h2>Strings of any length</h2>
+      <p>Loops over a string move the pointer by an amount that depends on the data. prove treats the tape as one unknown array: <code>next0(S)</code> is the first zero cell from S, and <code>@S:p-1=0</code> says every cell from S up to the pointer is clear.</p>
+      <p>Plain scans like <code>[&gt;]</code> need no invariant at all. Step two cells per pass by mistake and the loop can jump over the terminator, which the proof points out.</p>
+    </div>
+    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>clear.bf</span></div><pre>{bf(CLEAR_SRC)}</pre><pre>{term(CLEAR_TERM)}</pre></div>
+  </div>
+  <div class="split">
+    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>terminal</span></div><pre>{term(DIVMOD_TERM)}</pre></div>
+    <div class="text">
+      <p class="kicker">Finds what descriptions leave out</p>
+      <h2>The classic divmod has a catch</h2>
+      <p>With 8-bit cells, small routines are proved by simply running every input: 65,280 of them in about a second, termination included. Here it showed that the well-known divmod breaks when dividing by 1, and that it reads a seventh cell that must be 0.</p>
+      <p>Contracts inside contracts are proved once and then used as summaries, so a sort is proved from its compare-and-swap, and a GCD from a 16-bit library.</p>
+    </div>
+  </div>
+  <div class="engines">
+    <div><b>run · test</b><p>Every contract is also checked at run time, on each call, so tests and debugging use it as a precise assertion.</p></div>
+    <div><b>prove --method exhaustive</b><p>Runs every input the requires allows. Complete for routines with a few free cells, and needs no invariant.</p></div>
+    <div><b>prove --method smt</b><p>z3 checks every condition for all values at once, with invariants for loops and inner contracts as summaries.</p></div>
+  </div>
+</div></section>
+
+<section class="band alt" id="features"><div class="wrap">
   <div class="split">
     <div class="text">
       <p class="kicker">Static checks</p>
@@ -389,15 +466,6 @@ footer a{{color:var(--mute)}}
     </div>
   </div>
   <div class="split">
-    <div class="win"><div class="bar3"><i></i><i></i><i></i><span>multiply.bf</span></div><pre>{bf(PROVE_SRC)}</pre><pre>{term(PROVE_TERM)}</pre></div>
-    <div class="text">
-      <p class="kicker">Proofs</p>
-      <h2>Prove a routine for every input</h2>
-      <p>A contract says what a routine needs and what it gives back. <code>bfdev prove</code> checks it for every input the <code>requires</code> allows, and fails if the routine touches any cell the contract does not name.</p>
-      <p>With 8-bit cells, trying all inputs of a two-cell routine takes about a second and needs nothing more. Here it found that the classic divmod breaks when dividing by 1. For longer loops, an <code>{{invariant}}</code> lets the z3 solver prove the routine at once.</p>
-    </div>
-  </div>
-  <div class="split">
     <div class="text">
       <p class="kicker">Debugging</p>
       <h2>Stop exactly where you want, every time</h2>
@@ -409,7 +477,7 @@ footer a{{color:var(--mute)}}
   <div class="feats">{feats}</div>
 </div></section>
 
-<section class="band alt" id="speed"><div class="wrap">
+<section class="band" id="speed"><div class="wrap">
   <div class="split">
     <div class="text">
       <p class="kicker">Performance</p>
@@ -426,7 +494,7 @@ footer a{{color:var(--mute)}}
   </div>
 </div></section>
 
-<section class="band" id="agents"><div class="wrap">
+<section class="band alt" id="agents"><div class="wrap">
   <div class="split">
     <div class="text">
       <p class="kicker">Built for AI agents</p>
@@ -447,14 +515,14 @@ footer a{{color:var(--mute)}}
   </div>
 </div></section>
 
-<section class="band alt" id="examples"><div class="wrap">
+<section class="band" id="examples"><div class="wrap">
   <h2>Programs written with it</h2>
   <p class="lead">Most of these were written by AI agents trying bfdev out, from a Game of Life on a torus to an interpreter for a stack language. Every one is in the repository with its tests: {total_tests} cases in all.</p>
   <ul class="ex">{ex_rows}</ul>
-  <p class="note">Bars show the number of BF commands in each program.</p>
+  <p class="note">Bars show the number of BF commands in each program. A green tag counts the contracts that <code>bfdev prove</code> proves.</p>
 </div></section>
 
-<section class="band" id="start"><div class="wrap">
+<section class="band alt" id="start"><div class="wrap">
   <h2>Quick start</h2>
   <p class="lead">bfdev is a single Rust binary.</p>
   <div class="qs">

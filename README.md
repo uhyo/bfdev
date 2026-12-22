@@ -14,6 +14,15 @@ It is built to be driven by AI agents as much as by people:
 There is no other language that compiles to BF here. You write the eight commands;
 bfdev only adds things that make them easier to write, check and debug.
 
+Its biggest strength is **verification**. A routine can carry a contract,
+`{requires ...}` ... `{ensures ...}`, and `bfdev prove` shows that the contract holds
+for every input it allows: by running every input when there are few, or with the z3
+SMT solver, using loop invariants and inner contracts as summaries. It also checks
+that the routine touches no cell the contract does not name, and when a contract does
+not hold it prints an input that breaks it. The examples carry 147 contracts, all
+proved, among them a bubble sort proved to return its input sorted. See
+[Contracts and proofs](#contracts-and-proofs).
+
 ## Build
 
 ```sh
