@@ -282,8 +282,14 @@ pub struct Program {
     pub parent: Vec<u32>,
     pub annots: Vec<Annotation>,
     pub pragmas: Vec<(String, String, Pos)>,
-    /// `{layout ...}` names: name -> address.
+    /// `{layout ...}` names: name -> address. A name that two layouts define is
+    /// listed once per layout, qualified as `MARK.name`.
     pub layout: Vec<(String, Addr)>,
+    /// Every layout field as written: name -> address.
+    pub fields: Vec<(String, Addr)>,
+    /// Per op: inside a `{nowrap}` region, where `+` and `-` must not wrap.
+    /// Empty when the program has no such region.
+    pub checked: Vec<bool>,
     pub line_comment: Vec<String>,
     pub line_prose: Vec<String>,
     pub line_has_ops: Vec<bool>,
@@ -296,6 +302,8 @@ pub enum Annotated {
     Assert(Vec<Cond>, Vec<(String, Option<Expr>)>),
     Config(Vec<(String, String)>),
     Layout(Vec<(String, Addr)>),
+    /// `{nowrap}` (true) or `{wrap}` (false).
+    NoWrap(bool),
 }
 
 fn tokenize(s: &str) -> Vec<String> {
@@ -368,7 +376,8 @@ fn is_ident(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub const RESERVED: [&str; 12] = ["p", "ptr", "c", "cell", "steps", "out", "read", "last", "mark", "assert", "config", "layout"];
+pub const RESERVED: [&str; 14] =
+    ["p", "ptr", "c", "cell", "steps", "out", "read", "last", "mark", "assert", "config", "layout", "nowrap", "wrap"];
 
 pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
     let toks = tokenize(text);
@@ -384,6 +393,9 @@ pub fn parse_annotation(text: &str) -> Result<Annotated, String> {
             pairs.push((k.to_string(), v.to_string()));
         }
         return Ok(Annotated::Config(pairs));
+    }
+    if toks.len() == 1 && (toks[0] == "nowrap" || toks[0] == "wrap") {
+        return Ok(Annotated::NoWrap(toks[0] == "nowrap"));
     }
     if toks[0] == "layout" {
         let mut rest = &toks[1..];
@@ -597,7 +609,18 @@ impl ExprParser {
 
     fn word(&mut self) -> String {
         let start = self.i;
-        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+        loop {
+            while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                self.i += 1;
+            }
+            // `K.m`: a layout field counted from mark K.
+            let dot = self.i > start
+                && self.c[start].is_ascii_alphabetic()
+                && self.peek() == Some('.')
+                && self.c.get(self.i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_');
+            if !dot {
+                break;
+            }
             self.i += 1;
         }
         self.c[start..self.i].iter().collect()
@@ -699,10 +722,98 @@ fn parse_i64(s: &str) -> Result<i64, String> {
 }
 
 /// `NAME`, `NAME+3`, `NAME-1` -> (NAME, offset)
+/// Where a layout name points. `K.m` is field `m` counted from mark `K`: from K's own
+/// layout if it has an `m`, else with the offset `m` has in the layout that defines it.
+/// Ok(None): not a layout name (so a mark, if anything).
+pub fn lookup_name(n: &str, fields: &[(String, Addr)]) -> Result<Option<Addr>, String> {
+    match n.split_once('.') {
+        Some((k, f)) => {
+            if let Some((_, a)) = fields.iter().find(|(m, a)| m == f && a.base == Base::Name(k.to_string())) {
+                return Ok(Some(a.clone()));
+            }
+            let rel: Vec<i64> = fields.iter().filter(|(m, a)| m == f && a.base != Base::Abs).map(|(_, a)| a.off).collect();
+            match rel.as_slice() {
+                [] if fields.iter().any(|(m, _)| m == f) => {
+                    Err(format!("`{n}`: `{f}` is a fixed cell; `MARK.{f}` needs a field of a {{layout MARK: ...}}"))
+                }
+                [] => Err(format!("`{n}`: no {{layout}} defines a field `{f}`")),
+                [o, rest @ ..] if rest.iter().all(|x| x == o) => Ok(Some(Addr { base: Base::Name(k.to_string()), off: *o })),
+                _ => Err(format!("`{n}`: layouts give `{f}` different offsets; name the layout's own mark, e.g. `F.{f}`")),
+            }
+        }
+        None => {
+            let defs: Vec<&Addr> = fields.iter().filter(|(m, _)| m == n).map(|(_, a)| a).collect();
+            match defs.as_slice() {
+                [] => Ok(None),
+                [a] => Ok(Some((*a).clone())),
+                many => Err(format!(
+                    "`{n}` is a field of several layouts ({}); write which one, e.g. `{}`",
+                    many.iter()
+                        .filter_map(|a| if let Base::Name(b) = &a.base { Some(format!("{b}.{n}")) } else { None })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    many.iter().find_map(|a| if let Base::Name(b) = &a.base { Some(format!("{b}.{n}")) } else { None }).unwrap_or_default()
+                )),
+            }
+        }
+    }
+}
+
+/// Replace qualified names (`K.m`) by addresses, and report ambiguous plain names.
+pub fn qualify_expr(e: &mut Expr, fields: &[(String, Addr)]) -> Result<(), String> {
+    match e {
+        Expr::Name(n) => {
+            let a = lookup_name(n, fields)?;
+            if n.contains('.') {
+                *e = Expr::At(a.expect("qualified names resolve or fail"));
+            }
+            Ok(())
+        }
+        Expr::At(a) => qualify_addr(a, fields),
+        Expr::Neg(x) => qualify_expr(x, fields),
+        Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+            qualify_expr(a, fields)?;
+            qualify_expr(b, fields)
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn qualify_addr(a: &mut Addr, fields: &[(String, Addr)]) -> Result<(), String> {
+    if let Base::Name(n) = &a.base {
+        let found = lookup_name(n, fields)?;
+        if n.contains('.') {
+            let t = found.expect("qualified names resolve or fail");
+            *a = Addr { base: t.base, off: t.off + a.off };
+        }
+    }
+    Ok(())
+}
+
+impl Program {
+    /// Whether op `i` is inside a `{nowrap}` region.
+    #[inline]
+    pub fn is_checked(&self, i: usize) -> bool {
+        self.checked.get(i).copied().unwrap_or(false)
+    }
+
+    /// Resolve qualified names in a condition given on the command line.
+    pub fn qualify_cond(&self, c: &mut Cond) -> Result<(), String> {
+        match &mut c.lhs {
+            Lhs::Expr(e) => qualify_expr(e, &self.fields)?,
+            Lhs::Range(a, b) => {
+                qualify_addr(a, &self.fields)?;
+                qualify_addr(b, &self.fields)?;
+            }
+        }
+        qualify_expr(&mut c.rhs, &self.fields)
+    }
+}
+
 fn split_name(s: &str) -> Option<(String, i64)> {
     let k = s.find(['+', '-']).unwrap_or(s.len());
     let (n, o) = s.split_at(k);
-    if !is_ident(n) {
+    if !is_ident(n) && !n.split_once('.').is_some_and(|(a, b)| is_ident(a) && is_ident(b)) {
         return None;
     }
     let off = if o.is_empty() { 0 } else { o.parse::<i64>().ok()? };
@@ -736,11 +847,18 @@ impl Program {
         let mut line_comment = vec![String::new(); n];
         let mut line_prose = vec![String::new(); n];
         let mut stack: Vec<usize> = Vec::new();
+        // `{nowrap}` lasts until `{wrap}` or the end of the loop body it is in.
+        let mut nowrap: Vec<bool> = vec![false];
+        let mut any_nowrap = false;
+        let mut checked: Vec<bool> = Vec::new();
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         let (mut line, mut col) = (1u32, 1u32);
         let mut prev: char = '\n';
         let mut i = 0;
         while i < chars.len() {
+            while checked.len() < ops.len() {
+                checked.push(*nowrap.last().unwrap());
+            }
             let c = chars[i];
             let pos = Pos { line, col };
             let li = (line - 1) as usize;
@@ -802,12 +920,21 @@ impl Program {
                     }
                     Ok(Annotated::Layout(items)) => {
                         for (n, a) in items {
-                            if layout.iter().any(|(m, _)| *m == n) {
+                            // The same name may name a field in layouts of different marks
+                            // (used as F.m and K.m); anything else is a clash.
+                            let clash = layout.iter().any(|(m, b): &(String, Addr)| {
+                                *m == n && (b.base == a.base || b.base == Base::Abs || a.base == Base::Abs)
+                            });
+                            if clash {
                                 diags.push(Diag::new(Severity::Error, "bad-annotation", pos, format!("cell name `{n}` is defined twice")));
                             } else {
                                 layout.push((n, a));
                             }
                         }
+                    }
+                    Ok(Annotated::NoWrap(on)) => {
+                        *nowrap.last_mut().unwrap() = on;
+                        any_nowrap |= on;
                     }
                     Ok(Annotated::Config(ps)) => {
                         for (k, v) in ps {
@@ -877,9 +1004,18 @@ impl Program {
                     }
                 }
                 match cmd {
-                    Cmd::Open => stack.push(idx),
+                    Cmd::Open => {
+                        stack.push(idx);
+                        let on = *nowrap.last().unwrap();
+                        nowrap.push(on);
+                    }
                     Cmd::Close => match stack.pop() {
-                        Some(o) => pairs.push((o, idx)),
+                        Some(o) => {
+                            pairs.push((o, idx));
+                            if nowrap.len() > 1 {
+                                nowrap.pop();
+                            }
+                        }
                         None => diags.push(Diag::new(
                             Severity::Error,
                             "unmatched-close",
@@ -899,6 +1035,12 @@ impl Program {
             prev = c;
             col += 1;
             i += 1;
+        }
+        while checked.len() < ops.len() {
+            checked.push(*nowrap.last().unwrap());
+        }
+        if !any_nowrap {
+            checked.clear();
         }
         for &o in &stack {
             diags.push(Diag::new(Severity::Error, "unmatched-open", ops[o].pos, "`[` is never closed by `]`"));
@@ -931,6 +1073,34 @@ impl Program {
         for p in line_prose.iter_mut() {
             *p = p.trim().to_string();
         }
+        // Names defined by several layouts are listed as MARK.name; then qualified
+        // names in annotations are turned into plain addresses.
+        let fields = layout;
+        let mut layout: Vec<(String, Addr)> = Vec::new();
+        for (n, a) in &fields {
+            let shared = fields.iter().filter(|(m, _)| m == n).count() > 1;
+            match (&a.base, shared) {
+                (Base::Name(b), true) => layout.push((format!("{b}.{n}"), a.clone())),
+                _ => layout.push((n.clone(), a.clone())),
+            }
+        }
+        for ann in annots.iter_mut() {
+            let mut err = None;
+            for c in ann.conds.iter_mut() {
+                let r = match &mut c.lhs {
+                    Lhs::Expr(e) => qualify_expr(e, &fields),
+                    Lhs::Range(a, b) => qualify_addr(a, &fields).and_then(|_| qualify_addr(b, &fields)),
+                }
+                .and_then(|_| qualify_expr(&mut c.rhs, &fields));
+                err = err.or(r.err());
+            }
+            for (_, e) in ann.marks.iter_mut().filter_map(|(n, e)| e.as_mut().map(|e| (n, e))) {
+                err = err.or(qualify_expr(e, &fields).err());
+            }
+            if let Some(e) = err {
+                diags.push(Diag::new(Severity::Error, "bad-annotation", ann.pos, e));
+            }
+        }
         diags.sort_by_key(|d| (d.line, d.col));
         Program {
             name: name.to_string(),
@@ -941,6 +1111,8 @@ impl Program {
             annots,
             pragmas,
             layout,
+            fields,
+            checked,
             line_comment,
             line_prose,
             line_has_ops,

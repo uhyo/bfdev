@@ -19,6 +19,8 @@ pub fn step(p: &Program, m: &mut Machine, pc: &mut usize) -> Result<Ev, Fault> {
     match op.kind {
         OpKind::Cmd(c) => {
             match c {
+                Cmd::Inc if p.is_checked(*pc) => m.add_checked(1)?,
+                Cmd::Dec if p.is_checked(*pc) => m.add_checked(-1)?,
                 Cmd::Inc => m.add(1)?,
                 Cmd::Dec => m.add(-1)?,
                 Cmd::Left => m.move_by(-1)?,

@@ -394,6 +394,19 @@ impl Machine {
     }
 
     #[inline(always)]
+    /// Add without wrapping, whatever the config says (inside `{nowrap}`).
+    pub fn add_checked(&mut self, d: i64) -> Result<(), Fault> {
+        let v = self.tape[self.idx] as i64 + d;
+        if v < 0 {
+            return Err(Fault::Underflow { value: v });
+        }
+        if v > self.max as i64 {
+            return Err(Fault::Overflow { value: v });
+        }
+        self.tape[self.idx] = v as u32;
+        Ok(())
+    }
+
     pub fn add(&mut self, d: i64) -> Result<(), Fault> {
         let v = self.norm(self.tape[self.idx] as i64 + d)?;
         self.tape[self.idx] = v;

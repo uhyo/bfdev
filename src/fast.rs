@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub enum Ir {
     Add(i64),
+    /// An add inside `{nowrap}`: faults instead of wrapping.
+    AddChecked(i64),
     Move(i64),
     Out,
     In,
@@ -85,7 +87,9 @@ pub fn compile_with(p: &Program, wrap: bool, negative: bool, barriers: &HashSet<
             }
             OpKind::Cmd(c @ (Cmd::Inc | Cmd::Dec | Cmd::Left | Cmd::Right)) => {
                 let is_move = matches!(c, Cmd::Left | Cmd::Right);
-                let mixed_ok = if is_move { negative } else { wrap };
+                // Inside {nowrap}: + and - never wrap, so runs of one sign only.
+                let checked = !is_move && p.is_checked(i);
+                let mixed_ok = if is_move { negative } else { wrap && !checked };
                 let mut d = 0i64;
                 let mut j = i;
                 while j < ops.len() && (j == i || !barriers.contains(&j)) {
@@ -95,13 +99,19 @@ pub fn compile_with(p: &Program, wrap: bool, negative: bool, barriers: &HashSet<
                         (false, Cmd::Dec) | (true, Cmd::Left) => -1,
                         _ => break,
                     };
-                    if !mixed_ok && k != c {
+                    if (!mixed_ok && k != c) || (!is_move && p.is_checked(j) != checked) {
                         break;
                     }
                     d += delta;
                     j += 1;
                 }
-                let ir = if is_move { Ir::Move(d) } else { Ir::Add(d) };
+                let ir = if is_move {
+                    Ir::Move(d)
+                } else if checked {
+                    Ir::AddChecked(d)
+                } else {
+                    Ir::Add(d)
+                };
                 out.push(IrOp { ir, src: i as u32, n: (j - i) as u32 });
                 i = j;
             }
@@ -182,6 +192,9 @@ fn block_at(p: &Program, i: usize, barriers: &HashSet<usize>) -> Option<(Ir, usi
     let mut j = i;
     while j < p.ops.len() && (j == i || !barriers.contains(&j)) {
         let OpKind::Cmd(c) = p.ops[j].kind else { break };
+        if p.is_checked(j) && matches!(c, Cmd::Inc | Cmd::Dec) {
+            break;
+        }
         match c {
             Cmd::Left | Cmd::Right => {
                 off += if c == Cmd::Right { 1 } else { -1 };
@@ -227,7 +240,7 @@ fn try_optimize(p: &Program, open: usize, close: usize, wrap: bool, barriers: &H
     let mut deltas: BTreeMap<i64, i64> = BTreeMap::new();
     let mut signs: BTreeMap<i64, (bool, bool)> = BTreeMap::new();
     for j in open + 1..close {
-        if barriers.contains(&j) {
+        if barriers.contains(&j) || (p.is_checked(j) && matches!(p.ops[j].kind, OpKind::Cmd(Cmd::Inc | Cmd::Dec))) {
             return None;
         }
         match p.ops[j].kind {
@@ -533,6 +546,10 @@ impl Exec {
                 rp!(m.move_by(*d), op.src, op.n);
                 m.steps += op.n as u64;
             }
+            Ir::AddChecked(d) => {
+                rp!(m.add_checked(*d), op.src, op.n);
+                m.steps += op.n as u64;
+            }
             Ir::Out => {
                 tr!(m.write());
                 m.steps += 1;
@@ -665,7 +682,9 @@ mod tests {
         }
     }
 
-    const ANNOTS: [&str; 10] = [
+    const ANNOTS: [&str; 12] = [
+        "{nowrap}",
+        "{wrap}",
         "{mark A}",
         "{mark B=p+1}",
         "{p>=A}",

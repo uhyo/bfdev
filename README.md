@@ -39,6 +39,7 @@ gives back portable BF (it notes on stderr when `{config}` settings are dropped)
 | `{mark F}` | Remember the current pointer position as `F` (for frames that move). `{mark F=p-15}` records a computed position instead. |
 | `{layout F: sum=0 carry=+1}` | Names for cells relative to mark `F`, shown in state dumps and usable in assertions. `{layout n=1 ch=2}` names fixed cells. |
 | `{config cells=16 eof=keep}` | The program's own semantics. Command-line flags override it. |
+| `{nowrap}` | From here to `{wrap}` or the end of the enclosing loop body, `+` and `-` stop with an overflow error instead of wrapping. |
 
 `{config}` keys: `cells` (8, 16 or 32 bits), `overflow` (`wrap` or `error`), `eof`
 (`zero`, `keep` or `max`), `negative` (`error` or `allow`), `tape_limit`, `max_steps`,
@@ -90,7 +91,7 @@ Examples:
 {last='\n' (c=0)+(c=1)=1}    // just read a newline; the cell is a 0/1 flag
 ```
 
-`p`, `c`, `read`, `last`, `steps` and `out` are reserved and cannot be layout or mark
+`p`, `c`, `read`, `last`, `steps`, `out`, `nowrap` and `wrap` are reserved and cannot be layout or mark
 names. `check` reports a name that is neither a layout name nor set by any `{mark}`.
 
 When an assertion fails, the message shows both sides and the cells it read, e.g.
@@ -128,10 +129,18 @@ mean nothing there, so name the frame instead:
 - `check` warns about a loop whose body changes cells, moves both right and left, and
   still ends a fixed distance from where it started: that is usually a miscounted `<`
   or `>`. When the walk is intended, put an assertion such as `{mark W}` or `{p=...}`
-  inside the loop.
+  inside the loop; for a body that runs at most once, end it with `{c=0}`.
+- The if-zero idiom `>+<[>-]>[- ... >]<<` (and its mirror with `<`) is recognised: its
+  second loop gets no warning, and the pointer is known again after it, two cells
+  past where the first loop started.
 - A mark set inside a loop or an if-style body is only known after it when every path
   sets it to the same place; otherwise `{p=F+2}` after it is checked at run time only
   (`check` says so as an info).
+- Several frames can share field names: with `{layout F: m=0 cy=1}` and
+  `{layout K: m=-2 d=3}`, write `F.m` and `K.m` (a plain `m` is then an error, since it
+  is ambiguous). `K.cy` also works: a field of another layout counted from mark `K`,
+  when that field has one offset. Qualified names work in assertions, `--when` and test
+  keys, and dumps show them as `K.m(@2)=0`.
 - Dumps from `run`, `debug` and failed tests show the marks and the `{layout}` names
   with their cells and values, e.g. `names [frame F]: top(@11)=5 tmp(@14)=0`. Text dumps
   list fixed names and the names of the mark set most recently; `--all-names` lists the
@@ -140,6 +149,20 @@ mean nothing there, so name the frame instead:
 `examples/brackets/brackets.bf` (a bracket-matching checker with a stack) is a complete
 program written this way. [examples/](examples/README.md) has more, from a decimal printer
 to a sieve of Eratosthenes and a BF interpreter in BF.
+
+### Overflow checks for one part of a program
+
+Most BF programs rely on 8-bit wrapping somewhere, so `--overflow error` is too strict
+for the whole program. `{nowrap}` turns the check on for one part instead: it lasts
+until `{wrap}` or until the `]` that ends the loop body it is in, whichever comes
+first.
+
+```bf
+[                       // one decimal digit per iteration
+  {nowrap}              // a counter here must never pass 255
+  >+<-
+]                       // wrapping is allowed again after the loop
+```
 
 ## Commands
 

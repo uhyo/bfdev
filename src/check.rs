@@ -85,6 +85,8 @@ struct Walker<'a> {
     after: Vec<Option<String>>,
     diags: Vec<Diag>,
     loops: Vec<LoopInfo>,
+    /// Pointer state just before each `[` (for the if-zero idiom).
+    open_state: HashMap<usize, Sp>,
 }
 
 /// `p`, `p+k`, `k+p`, `p-k` -> k
@@ -101,6 +103,37 @@ fn ptr_plus_const(e: &Expr) -> Option<i64> {
         },
         _ => None,
     }
+}
+
+/// The if-zero idiom `>+<[>-]>[- ... >]<<` (or its mirror): the loop at `open` runs at
+/// most once, so ending one cell away from its start is intended. Recognised by the
+/// loop just before it, `[>-]>` (`[<-]<`), and a body that starts by clearing its flag.
+fn runs_once(p: &crate::source::Program, open: usize, net: i64) -> bool {
+    if_idiom(p, open) == Some(net)
+}
+
+/// If the loop at `open` is the second loop of the if-zero idiom, the direction of
+/// its one-cell move: +1 for `>+<[>-]>[-...>]`, -1 for the mirror.
+fn if_idiom(p: &crate::source::Program, open: usize) -> Option<i64> {
+    let (step, net) = match p.ops.get(open.wrapping_sub(1)).map(|o| o.kind) {
+        Some(OpKind::Cmd(Cmd::Right)) => (Cmd::Right, 1),
+        Some(OpKind::Cmd(Cmd::Left)) => (Cmd::Left, -1),
+        _ => return None,
+    };
+    let cmd = |j: usize| match p.ops.get(j).map(|o| o.kind) {
+        Some(OpKind::Cmd(c)) => Some(c),
+        _ => None,
+    };
+    let first_in_body = (open + 1..p.jump[open] as usize).find(|&j| matches!(p.ops[j].kind, OpKind::Cmd(_)));
+    let ok = open >= 5
+        && cmd(open - 1) == Some(step)
+        && cmd(open - 2) == Some(Cmd::Close)
+        && cmd(open - 3) == Some(Cmd::Dec)
+        && cmd(open - 4) == Some(step)
+        && cmd(open - 5) == Some(Cmd::Open)
+        && first_in_body.and_then(cmd) == Some(Cmd::Dec)
+        && p.jump[open - 5] as usize == open - 2;
+    ok.then_some(net)
 }
 
 impl Walker<'_> {
@@ -153,7 +186,16 @@ impl Walker<'_> {
                     let col = self.p.ops[i].pos.col;
                     let same_line = self.p.ops.iter().filter(|o| o.pos.line == line && o.kind == OpKind::Cmd(Cmd::Open)).count() > 1;
                     let lname = if same_line { format!("L{line}:{col}") } else { format!("L{line}") };
-                    let entry = if s == Sp::Unknown { self.fresh(lname.clone()) } else { s };
+                    self.open_state.insert(i, s);
+                    // The if-zero idiom: the body runs only when the first loop was
+                    // skipped, so it starts one cell past where that loop started.
+                    let idiom = if_idiom(self.p, i)
+                        .and_then(|d| self.open_state.get(&(i - 5)).copied().filter(|b| *b != Sp::Unknown).map(|b| (d, b)));
+                    let s_in = match idiom {
+                        Some((d, b)) => b.add(d),
+                        None => s,
+                    };
+                    let entry = if s_in == Sp::Unknown { self.fresh(lname.clone()) } else { s_in };
                     let saved = self.marks.clone();
                     let end = self.walk(i + 1, close, entry, false, diag);
                     let end_marks = std::mem::take(&mut self.marks);
@@ -194,13 +236,13 @@ impl Walker<'_> {
                                 }
                                 j += 1;
                             }
-                            if changes && !annotated && right && left {
+                            if changes && !annotated && right && left && !runs_once(self.p, i, net) {
                                 self.diags.push(Diag::new(
                                     Severity::Warning,
                                     "moving-loop",
                                     self.p.ops[i].pos,
                                     format!(
-                                        "this loop moves right and left but ends {net:+} from where it started each time; if that is intended (a walk, or a body that runs at most once), say so with `{{mark W}}` after the `[` and `{{p=W{net:+}}}` before the `]`, otherwise a `<` or `>` is miscounted"
+                                        "this loop moves right and left but ends {net:+} from where it started each time; if it is a walk, say so with `{{mark W}}` after the `[` and `{{p=W{net:+}}}` before the `]`; if the body runs at most once, end it with `{{c=0}}`; otherwise a `<` or `>` is miscounted"
                                     ),
                                 ));
                             }
@@ -209,7 +251,12 @@ impl Walker<'_> {
                     // The body may run any number of times (or none), so after the loop
                     // only marks that the body leaves unchanged are still known.
                     self.marks = saved.into_iter().filter(|(k, v)| end_marks.get(k) == Some(v)).collect();
-                    s = if balanced { entry } else { Sp::Unknown };
+                    s = match idiom {
+                        // Both paths end two cells past the first loop's start.
+                        Some((d, b)) if end == entry.add(d) => b.add(2 * d),
+                        _ if balanced => entry,
+                        _ => Sp::Unknown,
+                    };
                     if record {
                         self.after[close] = self.show(s);
                     }
@@ -441,6 +488,7 @@ pub fn analyze(p: &Program, start_ptr: i64, allow: &[String]) -> Analysis {
     let mut w = Walker {
         p,
         layout: p.layout.iter().map(|(n, _)| n.clone()).collect(),
+        open_state: HashMap::new(),
         syms: Vec::new(),
         marks: HashMap::new(),
         before: vec![None; n],

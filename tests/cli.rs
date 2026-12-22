@@ -390,3 +390,52 @@ rest_zero = true
     assert_eq!(cases[0]["ok"], true, "{v}");
     assert_eq!(cases[1]["failures"][0]["expected"], "@1=0");
 }
+
+#[test]
+fn qualified_layout_names() {
+    // Two layouts share the field name m; K.cy applies F's offset for cy at mark K.
+    let f = temp(
+        "qual.bf",
+        "{layout F: m=0 cy=1}\n{layout K: m=-2 d=3}\n+>++{mark F}>>>+++{mark K}<<<\n{F.m=2 K.m=0 @K.m+1=0 K.cy=0 @K.d-3=3}\n",
+    );
+    let (v, code) = json(&["run", &f]);
+    assert_eq!(code, 0, "{v}");
+    let amb = temp("amb.bf", "{layout F: m=0}{layout K: m=1}{mark F}{mark K}{m=0}");
+    let (v, code) = json(&["check", &amb]);
+    assert_eq!(code, 5);
+    assert!(v["diagnostics"][0]["message"].as_str().unwrap().contains("F.m, K.m"), "{v}");
+    let t = temp(
+        "qual.bftest.toml",
+        &format!("[[case]]\nprogram = \"{f}\"\nexpect_at = {{ \"K.d\" = 0, \"F.cy\" = 0, \"F.m\" = 2 }}\n"),
+    );
+    let (v, code) = json(&["test", &t]);
+    assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+fn nowrap_regions_fault_instead_of_wrapping() {
+    // Inside the loop body {nowrap} is in force; after the loop, + wraps again.
+    let f = temp("nowrap.bf", "+*255>+[<{nowrap}->-]<+++.\n");
+    let o = bfdev(&["run", &f]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stdout));
+    assert_eq!(o.stdout, vec![1u8]);
+    let g = temp("nowrap2.bf", "+*250{nowrap}+*10\n");
+    let (v, code) = json(&["run", &g]);
+    assert_eq!(code, 1);
+    assert_eq!(v["error"]["kind"], "overflow");
+    assert_eq!(v["state"]["at"]["col"], 14);
+    assert_eq!(v["steps"], 255);
+}
+
+#[test]
+fn if_zero_idiom_is_tracked() {
+    // >+<[>-]>[- ... >]<< runs its body at most once and ends where it began.
+    let ok = temp("if.bf", ",>>+<[>-]>[-<<<+>>>>]<<{p=1}\n");
+    let (v, code) = json(&["check", &ok]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["diagnostics"].as_array().map(|a| a.len()), Some(0), "{v}");
+    let bad = temp("if2.bf", ",>>+<[>-]>[-<<<+>>>>]<<{p=2}\n");
+    let (v, code) = json(&["check", &bad]);
+    assert_eq!(code, 5);
+    assert_eq!(v["diagnostics"][0]["code"], "pointer-mismatch");
+}
