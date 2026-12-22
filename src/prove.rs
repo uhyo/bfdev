@@ -23,6 +23,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 mod arr;
+pub mod suggest;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {

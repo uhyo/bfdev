@@ -404,6 +404,40 @@ handle `,` inside a contract yet, nor `steps`, `out`, `read` or `last` with `smt
 Install z3 with `apt install z3`, `brew install z3` or `pip install z3-solver`. Only
 `--method smt` needs it.
 
+#### Suggesting invariants
+
+Finding a loop invariant is often the hard part of a proof. `bfdev suggest FILE`
+looks at each loop inside a contract that has no `{invariant}`, when the contract
+does not prove without one, and prints an invariant with which it does:
+
+```
+$ bfdev suggest multiply.bf
+multiply.bf:9:1 loop in the contract at line 8
+  {invariant b=old(b) tmp=0 prod=(old(a)-a)*old(b)%256}
+  the contract proves with it (80 sampled inputs) (0.9s)
+```
+
+It runs about 80 inputs that satisfy the `requires` and records the cells each time
+the loop condition is tested. From those it learns candidate conditions: constants,
+sums and differences (exact, or `% 256`, or `% 65536` for `xl+256*xh` pairs), `min`
+and `max` of cells and of what has been counted down so far (`old(x)-x`), and 0/1
+cells that equal a comparison. It adds simple templates and the `ensures` with each
+`old(x)` replaced by `old(x)-x`. Candidates that a sampled input breaks are dropped;
+then the solver drops, one at a time, those that one pass of the loop may break,
+until the contract proves (or nothing is left). Last, each condition the proof does
+not need is dropped, so what is printed is short.
+
+The file is not changed: paste the invariant after the loop's `[`, read it, and run
+`bfdev prove`. A suggestion is a proof, not a guess: the contract was proved with it.
+It may say things differently from how you would, like `f=(old(ah)<ah)` for a
+borrow flag.
+
+`--line N` limits it to the contract whose `requires` is on that line, or to the loop
+whose `[` is (then an invariant already there is replaced, and its `decreases` is
+kept). `--timeout` is seconds per loop (default 300). Loops that move the pointer,
+and contracts with ranges whose length depends on the input, are not handled yet.
+Exit code 0 when every loop got an invariant, 6 otherwise.
+
 ## Commands
 
 | Command | What it does |
@@ -416,6 +450,7 @@ Install z3 with `apt install z3`, `brew install z3` or `pip install z3-solver`. 
 | `profile FILE` | Hottest loops (entries, iterations, steps with and without nested loops) and hottest lines. |
 | `test PATH...` | Runs `*.bftest.toml` test files. |
 | `prove FILE...` | Proves each `{requires}`...`{ensures}` contract for every input (see [Contracts and proofs](#contracts-and-proofs)). |
+| `suggest FILE` | Suggests `{invariant}`s with which loops in contracts prove (see [Suggesting invariants](#suggesting-invariants)). |
 | `strip FILE` | Prints portable BF. |
 
 Shared options for `run`, `debug`, `trace` and `profile`:
