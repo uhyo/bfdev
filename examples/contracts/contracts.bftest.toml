@@ -32,3 +32,9 @@ name = "max: 200 and 9"
 program = "max.bf"
 tape = [200, 9]
 expect_tape = [0, 0, 200]
+
+[[case]]
+name = "digits: 237"
+program = "digits.bf"
+tape = [237]
+expect_at = { ones = 7, tens = 3, hundreds = 2 }

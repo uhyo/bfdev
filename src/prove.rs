@@ -74,6 +74,9 @@ pub struct Outcome {
     /// SMT only: cell values at the point of failure, when they differ from the inputs.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub state: Vec<Value>,
+    /// SMT only: inner contracts used as summaries (their {requires} positions).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<Pos>,
     pub millis: u64,
 }
 
@@ -91,6 +94,8 @@ struct Setup<'a> {
     abs: Option<i64>,
     /// Marks known when the contract starts: name -> offset from the start.
     marks: HashMap<String, i64>,
+    /// Marks set before the contract, placed by `p=F+k` in its requires: name -> offset.
+    preset: Vec<(String, i64)>,
     names: crate::machine::FxMap<String, Addr>,
     /// The cells the contract names: offset -> label.
     frame: BTreeMap<i64, String>,
@@ -119,12 +124,24 @@ impl<'a> Setup<'a> {
             cfg: cfg.clone(),
             abs,
             marks: HashMap::new(),
+            preset: Vec::new(),
             names: p.names(),
             frame: BTreeMap::new(),
             modifies: None,
             pinned: HashMap::new(),
             bounds: HashMap::new(),
         };
+        // `p=F+3` places a mark set before the contract: F is 3 cells left of the start.
+        for c in &req.conds {
+            if let (Lhs::Expr(Expr::Ptr), CmpOp::Eq) = (&c.lhs, c.op) {
+                if let Some((n, k)) = c.rhs.name_plus_const() {
+                    if !s.names.contains_key(n) && !req.marks.iter().any(|(m, _)| m == n) && !s.marks.contains_key(n) {
+                        s.marks.insert(n.to_string(), -k);
+                        s.preset.push((n.to_string(), -k));
+                    }
+                }
+            }
+        }
         for (n, e) in &req.marks {
             let off = match e {
                 None => 0,
@@ -352,8 +369,8 @@ impl<'a> Setup<'a> {
         if let Some(p0) = self.abs {
             return format!("@{}", p0 + off);
         }
-        match self.req.marks.first() {
-            Some((m, _)) => {
+        match self.req.marks.first().map(|(m, _)| m).or(self.preset.first().map(|(m, _)| m)) {
+            Some(m) => {
                 let o = off - self.marks[m];
                 if o == 0 { format!("@{m}") } else { format!("@{m}{o:+}") }
             }
@@ -381,7 +398,9 @@ fn resolve(a: &Addr, abs: Option<i64>, marks: &HashMap<String, i64>, names: &cra
                 }
                 match names.get(n) {
                     Some(t) if depth < 8 => go(t, abs, marks, names, ptr, depth + 1).map(|v| v + a.off),
-                    _ => Err(format!("`{n}` is not known when the contract starts; set it in the requires, e.g. {{requires mark {n} ...}}")),
+                    _ => Err(format!(
+                        "`{n}` is not known when the contract starts; set it in the requires ({{requires mark {n} ...}}), or say where it is with p={n}+k"
+                    )),
                 }
             }
         }
@@ -400,77 +419,113 @@ fn show(vals: &[Value]) -> String {
 // ---------------------------------------------------------------- driver
 
 pub fn prove(p: &Program, cfg: &Config, opt: &Options, only_line: Option<u32>) -> Vec<Outcome> {
-    let mut out = Vec::new();
-    for c in &p.contracts {
-        let req = &p.annots[c.requires as usize];
-        if only_line.is_some_and(|l| l != req.pos.line) {
+    let pos_of = |i: usize| p.annots[p.contracts[i].requires as usize].pos;
+    let mut todo: Vec<usize> = (0..p.contracts.len()).filter(|&i| only_line.is_none_or(|l| pos_of(i).line == l)).rev().collect();
+    let mut done: BTreeMap<usize, Outcome> = BTreeMap::new();
+    while let Some(i) = todo.pop() {
+        if done.contains_key(&i) {
             continue;
         }
-        let t0 = Instant::now();
-        let mut o = Outcome {
-            line: req.pos.line,
-            col: req.pos.col,
-            contract: req.text.clone(),
-            status: "unknown",
-            method: "none",
-            cases: None,
-            failing_cases: None,
-            conditions: None,
-            message: String::new(),
-            at: None,
-            inputs: Vec::new(),
-            state: Vec::new(),
-            millis: 0,
-        };
-        match Setup::new(p, c, cfg) {
-            Err((m, at)) => {
-                o.message = m;
-                o.at = at;
-            }
-            Ok(s) => {
-                let mut done = false;
-                // A contract whose loops carry invariants was written for the solver:
-                // try it first, and fall back to running every input.
-                let has_inv = (c.start..c.end).any(|i| matches!(p.ops[i].kind, OpKind::Assert(a) if p.annots[a as usize].kind == AnnKind::Invariant));
-                if opt.method == Method::Auto && has_inv {
-                    smt(&s, opt, &mut o);
-                    done = o.status != "unknown";
-                    if !done {
-                        let why = std::mem::take(&mut o.message);
-                        o.at = None;
-                        o.conditions = None;
-                        if exhaustive(&s, opt, &mut o).is_ok() {
-                            done = true;
-                        } else {
-                            o.method = "smt";
-                            o.message = why;
-                            done = true;
-                        }
-                    }
-                }
-                if !done && opt.method != Method::Smt {
-                    match exhaustive(&s, opt, &mut o) {
-                        Ok(()) => done = true,
-                        Err(n) if opt.method == Method::Exhaustive => {
-                            o.message = format!(
-                                "{} inputs would have to be tried, more than --max-cases {}; use --method smt",
-                                group(n),
-                                group(opt.max_cases as u128)
-                            );
-                            done = true;
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if !done {
-                    smt(&s, opt, &mut o);
-                }
+        let o = prove_one(p, i, cfg, opt);
+        // A proof that used an inner contract holds only if that one is proved too.
+        for u in &o.uses {
+            if let Some(j) = (0..p.contracts.len()).find(|&j| pos_of(j) == *u) {
+                todo.push(j);
             }
         }
-        o.millis = t0.elapsed().as_millis() as u64;
-        out.push(o);
+        done.insert(i, o);
     }
-    out
+    loop {
+        let mut changed = false;
+        let status: HashMap<(u32, u32), &'static str> = done.values().map(|o| ((o.line, o.col), o.status)).collect();
+        for o in done.values_mut() {
+            if o.status != "proved" {
+                continue;
+            }
+            if let Some(u) = o.uses.iter().find(|u| status.get(&(u.line, u.col)) != Some(&"proved")) {
+                o.status = "unknown";
+                o.message = format!("{}, but it relies on the contract at {}:{}, which is not proved", o.message, u.line, u.col);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    done.into_values().collect()
+}
+
+fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
+    let c = &p.contracts[i];
+    let req = &p.annots[c.requires as usize];
+    let t0 = Instant::now();
+    let mut o = Outcome {
+        line: req.pos.line,
+        col: req.pos.col,
+        contract: req.text.clone(),
+        status: "unknown",
+        method: "none",
+        cases: None,
+        failing_cases: None,
+        conditions: None,
+        message: String::new(),
+        at: None,
+        inputs: Vec::new(),
+        state: Vec::new(),
+        uses: Vec::new(),
+        millis: 0,
+    };
+    match Setup::new(p, c, cfg) {
+        Err((m, at)) => {
+            o.message = m;
+            o.at = at;
+        }
+        Ok(s) => {
+            let mut done = false;
+            // A contract whose loops carry invariants was written for the solver:
+            // try it first, and fall back to running every input.
+            // So was one with contracts inside it, which the solver uses as summaries.
+            let has_inv = (c.start + 1..c.end).any(|i| {
+                matches!(p.ops[i].kind, OpKind::Assert(a) if matches!(p.annots[a as usize].kind, AnnKind::Invariant | AnnKind::Requires))
+            });
+            if opt.method == Method::Auto && has_inv {
+                smt(&s, opt, &mut o);
+                done = o.status != "unknown";
+                if !done {
+                    let why = std::mem::take(&mut o.message);
+                    o.at = None;
+                    o.conditions = None;
+                    o.uses.clear();
+                    if exhaustive(&s, opt, &mut o).is_ok() {
+                        done = true;
+                    } else {
+                        o.method = "smt";
+                        o.message = why;
+                        done = true;
+                    }
+                }
+            }
+            if !done && opt.method != Method::Smt {
+                match exhaustive(&s, opt, &mut o) {
+                    Ok(()) => done = true,
+                    Err(n) if opt.method == Method::Exhaustive => {
+                        o.message = format!(
+                            "{} inputs would have to be tried, more than --max-cases {}; use --method smt",
+                            group(n),
+                            group(opt.max_cases as u128)
+                        );
+                        done = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !done {
+                smt(&s, opt, &mut o);
+            }
+        }
+    }
+    o.millis = t0.elapsed().as_millis() as u64;
+    o
 }
 
 fn group(n: u128) -> String {
@@ -557,6 +612,9 @@ fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
             }
             m.place(base);
             m.marks = Default::default();
+            for (n, off) in &s.preset {
+                m.marks.insert(n.clone(), base + off);
+            }
             m.last_mark = None;
             m.frames.clear();
             m.steps = 0;
@@ -842,6 +900,8 @@ struct Smt<'a> {
     p0: String,
     inputs: Vec<(String, String)>,
     vcs: usize,
+    /// Inner contracts used as summaries.
+    used: Vec<Pos>,
 }
 
 fn smt(s: &Setup, opt: &Options, o: &mut Outcome) {
@@ -875,6 +935,7 @@ fn smt(s: &Setup, opt: &Options, o: &mut Outcome) {
         p0: String::new(),
         inputs: Vec::new(),
         vcs: 0,
+        used: Vec::new(),
     };
     let r = z.run();
     if let (Some(dir), Some(log)) = (&opt.emit, z.sv.log.as_ref()) {
@@ -884,10 +945,21 @@ fn smt(s: &Setup, opt: &Options, o: &mut Outcome) {
         let _ = std::fs::write(f, log);
     }
     o.conditions = Some(z.vcs);
+    o.uses = z.used.clone();
     match r {
         Ok(()) => {
             o.status = "proved";
             o.message = format!("an SMT solver showed all {} conditions for every input", z.vcs);
+            if !z.used.is_empty() {
+                let at: Vec<String> = z.used.iter().map(|p| format!("{}:{}", p.line, p.col)).collect();
+                let many = at.len() > 1;
+                o.message += &format!(
+                    ", using the contract{} at {} for the code {}",
+                    if many { "s" } else { "" },
+                    at.join(", "),
+                    if many { "they cover" } else { "it covers" }
+                );
+            }
         }
         Err(Stop::Fail { msg, at, inputs, state }) => {
             o.status = "failed";
@@ -1028,6 +1100,13 @@ impl<'a> Smt<'a> {
                 if !differs {
                     state.clear();
                 }
+                // Leave out cells the requires fixes to one value, where they still hold it.
+                let offs: Vec<i64> = self.s.frame.keys().copied().collect();
+                let fixed = |k: usize, v: i64| offs.get(k).and_then(|o| self.s.pinned.get(o)) == Some(&v);
+                let inputs: Vec<Value> = inputs.into_iter().enumerate().filter(|(k, x)| !fixed(*k, x.value)).map(|(_, x)| x).collect();
+                let same = |k: usize| self.inputs.get(k).map(|(_, t)| t) == cells.get(k).map(|(_, t)| t);
+                let state: Vec<Value> =
+                    state.into_iter().enumerate().filter(|(k, x)| !(fixed(*k, x.value) && same(*k))).map(|(_, x)| x).collect();
                 Err(Stop::Fail { msg: what.into(), at: Some(at), inputs, state })
             }
             Answer::Unknown(m) => Err(Stop::Unknown { msg: format!("{}: {m}", what.into()), at: Some(at) }),
@@ -1310,6 +1389,13 @@ impl<'a> Smt<'a> {
                 }
                 OpKind::Cmd(Cmd::In) => return Err(unknown("prove does not support `,` yet", op.pos)),
                 OpKind::Marker => {}
+                OpKind::Assert(a) if p.annots[a as usize].kind == AnnKind::Requires => {
+                    // An inner contract: use it instead of the code it covers.
+                    let ci = p.contracts.iter().position(|c| c.requires == a).ok_or_else(|| unknown("unmatched {requires}", op.pos))?;
+                    self.call(ci, st)?;
+                    i = p.contracts[ci].end + 1;
+                    continue;
+                }
                 OpKind::Assert(a) => self.annotation(&p.annots[a as usize], st)?,
                 OpKind::Cmd(Cmd::Open) => {
                     self.exec_loop(i, st)?;
@@ -1386,6 +1472,119 @@ impl<'a> Smt<'a> {
         }
     }
 
+    /// What an inner contract may change, relative to where it starts, and where it
+    /// leaves the pointer.
+    fn call_shape(&self, ci: usize) -> Result<(Vec<i64>, i64), Stop> {
+        let p = self.s.p;
+        let c = &p.contracts[ci];
+        let req = &p.annots[c.requires as usize];
+        let ens = &p.annots[c.ensures as usize];
+        let at = req.pos;
+        let inner = Setup::new(p, c, &self.s.cfg)
+            .map_err(|(m, _)| unknown(format!("the contract at {}:{} cannot be used as a summary: {m}", at.line, at.col), at))?;
+        if inner.abs.is_some() {
+            return Err(unknown(
+                format!("the contract at {}:{} starts at a fixed cell (p=N), so it cannot be used inside a loop; start it at a mark instead", at.line, at.col),
+                at,
+            ));
+        }
+        let cells = match &inner.modifies {
+            Some(m) => m.iter().copied().collect(),
+            None => inner.frame.keys().copied().collect(),
+        };
+        Ok((cells, self.end_ptr(&inner, ens)?))
+    }
+
+    /// Where an inner contract leaves the pointer, from `p=...` in its ensures
+    /// (an offset from where it starts).
+    fn end_ptr(&self, inner: &Setup, ens: &Annotation) -> Result<i64, Stop> {
+        for c in &ens.conds {
+            if let (Lhs::Expr(Expr::Ptr), CmpOp::Eq) = (&c.lhs, c.op) {
+                if let Ok(o) = inner.position(&c.rhs, 0) {
+                    return Ok(o);
+                }
+            }
+        }
+        let at = inner.req.pos;
+        Err(unknown(
+            format!("the contract at {}:{} does not say where the pointer ends; add p=... to its {{ensures}} so other proofs can use it", at.line, at.col),
+            ens.pos,
+        ))
+    }
+
+    /// Use an inner contract in place of its code: its requires must hold here;
+    /// afterwards the cells it may change are unknown except for what its ensures
+    /// says. (The inner contract is proved on its own.)
+    fn call(&mut self, ci: usize, st: &mut St) -> Result<(), Stop> {
+        let s = self.s;
+        let p = s.p;
+        let c = &p.contracts[ci];
+        let req = &p.annots[c.requires as usize];
+        let ens = &p.annots[c.ensures as usize];
+        let at = req.pos;
+        let inner = Setup::new(p, c, &s.cfg)
+            .map_err(|(m, _)| unknown(format!("the contract at {}:{} cannot be used as a summary: {m}", at.line, at.col), at))?;
+        let start = st.ptr;
+        let map = |o: i64| -> Result<i64, Stop> {
+            match (inner.abs, s.abs) {
+                (None, _) => Ok(start + o),
+                (Some(n), Some(p0)) => Ok(n + o - p0),
+                (Some(_), None) => Err(unknown(
+                    format!("the contract at {}:{} starts at a fixed cell (p=N), but this one starts at a mark; start the inner one at a mark too", at.line, at.col),
+                    at,
+                )),
+            }
+        };
+        let place = format!("the requires of the contract at {}:{}", at.line, at.col);
+        self.set_marks(req, st)?;
+        for cnd in &req.conds {
+            let g = self.cond(cnd, st, at)?;
+            self.vc(&g, format!("{place} may fail here: `{}`", cnd.text), at, st)?;
+            self.hyps.push(g);
+        }
+        let es = self.esort();
+        let mut olds = Vec::new();
+        for e in &req.olds {
+            let t = self.term(e, st, at)?;
+            olds.push(self.def(t, &es)?);
+        }
+        let what = format!("the contract at {}:{} names", at.line, at.col);
+        for o in inner.frame.keys() {
+            self.cell(st, map(*o)?, at, &what)?;
+        }
+        let changes: Vec<i64> = match &inner.modifies {
+            Some(m) => m.iter().copied().collect(),
+            None => inner.frame.keys().copied().collect(),
+        };
+        let cs = self.csort();
+        for o in changes {
+            let t = self.fresh("s", &cs)?;
+            st.cells.insert(map(o)?, t);
+        }
+        st.ptr = map(self.end_ptr(&inner, ens)?)?;
+        // Marks set inside the inner code are not known afterwards.
+        for k in c.start + 1..c.end {
+            if let OpKind::Assert(a) = p.ops[k].kind {
+                for (n, _) in &p.annots[a as usize].marks {
+                    if !req.marks.iter().any(|(m, _)| m == n) {
+                        st.marks.remove(n);
+                    }
+                }
+            }
+        }
+        self.set_marks(ens, st)?;
+        self.olds.push(olds);
+        for cnd in &ens.conds {
+            let g = self.cond(cnd, st, ens.pos)?;
+            self.hyps.push(g);
+        }
+        self.olds.pop();
+        if !self.used.contains(&at) {
+            self.used.push(at);
+        }
+        Ok(())
+    }
+
     /// Offsets a loop body writes, relative to where it starts. Err if a loop inside
     /// it moves the pointer, or the body itself does.
     fn writes(&self, from: usize, to: usize) -> Result<BTreeSet<i64>, Stop> {
@@ -1393,7 +1592,17 @@ impl<'a> Smt<'a> {
         let mut off = 0i64;
         let mut stack: Vec<(i64, Pos)> = Vec::new();
         let mut out = BTreeSet::new();
-        for i in from..to {
+        let mut i = from;
+        while i < to {
+            if let OpKind::Assert(a) = p.ops[i].kind {
+                if let Some(ci) = p.contracts.iter().position(|c| c.requires == a) {
+                    let (cells, end) = self.call_shape(ci)?;
+                    out.extend(cells.iter().map(|o| off + o));
+                    off += end;
+                    i = p.contracts[ci].end + 1;
+                    continue;
+                }
+            }
             match p.ops[i].kind {
                 OpKind::Cmd(Cmd::Inc | Cmd::Dec | Cmd::In) => {
                     out.insert(off);
@@ -1412,6 +1621,7 @@ impl<'a> Smt<'a> {
                 }
                 _ => {}
             }
+            i += 1;
         }
         if off != 0 {
             let pos = p.ops[from - 1].pos;
@@ -1615,6 +1825,7 @@ impl<'a> Setup<'a> {
             cfg: self.cfg.clone(),
             abs: self.abs,
             marks: HashMap::new(),
+            preset: Vec::new(),
             names: self.names.clone(),
             frame: BTreeMap::new(),
             modifies: None,
