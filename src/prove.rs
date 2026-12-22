@@ -476,11 +476,22 @@ pub fn prove(p: &Program, cfg: &Config, opt: &Options, only_line: Option<u32>) -
     let pos_of = |i: usize| p.annots[p.contracts[i].requires as usize].pos;
     let mut todo: Vec<usize> = (0..p.contracts.len()).filter(|&i| only_line.is_none_or(|l| pos_of(i).line == l)).rev().collect();
     let mut done: BTreeMap<usize, Outcome> = BTreeMap::new();
+    // A contract with the same code and the same annotations as one already proved
+    // has the same proof: its outcome is reused (BF has no functions, so a routine
+    // used twice is written twice).
+    let mut seen: HashMap<String, usize> = HashMap::new();
     while let Some(i) = todo.pop() {
         if done.contains_key(&i) {
             continue;
         }
-        let o = prove_one(p, i, cfg, opt);
+        let key = contract_key(p, i);
+        let o = match seen.get(&key).and_then(|&j| done.get(&j).map(|o| (j, o))) {
+            Some((j, oj)) if oj.status != "failed" => reuse(p, i, j, oj),
+            _ => {
+                seen.insert(key, i);
+                prove_one(p, i, cfg, opt)
+            }
+        };
         // A proof that used an inner contract holds only if that one is proved too.
         for u in &o.uses {
             if let Some(j) = (0..p.contracts.len()).find(|&j| pos_of(j) == *u) {
@@ -507,6 +518,57 @@ pub fn prove(p: &Program, cfg: &Config, opt: &Options, only_line: Option<u32>) -
         }
     }
     done.into_values().collect()
+}
+
+/// What a contract's proof depends on: its commands and annotations as parsed, and
+/// which `+`/`-` may not wrap. Positions and the source text around it do not count.
+fn contract_key(p: &Program, i: usize) -> String {
+    use std::fmt::Write as _;
+    let c = &p.contracts[i];
+    let mut k = String::new();
+    for j in c.start..=c.end {
+        match p.ops[j].kind {
+            OpKind::Cmd(cmd) => k.push(cmd.ch()),
+            OpKind::Marker => k.push('#'),
+            OpKind::Assert(a) => {
+                let n = &p.annots[a as usize];
+                let _ = write!(
+                    k,
+                    "{{{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}}}",
+                    n.kind, n.conds, n.marks, n.modifies, n.modifies_spans, n.reads, n.reads_spans, n.decreases, n.olds, n.keep, n.keep_spans
+                );
+            }
+        }
+        if p.checked.get(j).copied().unwrap_or(false) {
+            k.push('!');
+        }
+    }
+    k
+}
+
+/// The outcome of contract i, taken from contract j with the same key: the contracts
+/// inside it are the ones at the same place relative to i.
+fn reuse(p: &Program, i: usize, j: usize, oj: &Outcome) -> Outcome {
+    let (ci, cj) = (&p.contracts[i], &p.contracts[j]);
+    let pos = |k: usize| p.annots[p.contracts[k].requires as usize].pos;
+    let shift = |u: &Pos| -> Option<Pos> {
+        let k = (0..p.contracts.len()).find(|&k| pos(k) == *u)?;
+        let start = p.contracts[k].start + ci.start - cj.start;
+        (0..p.contracts.len()).find(|&m| p.contracts[m].start == start).map(pos)
+    };
+    let (pi, pj) = (pos(i), pos(j));
+    let mut o = oj.clone();
+    o.line = pi.line;
+    o.col = pi.col;
+    o.contract = p.annots[ci.requires as usize].text.clone();
+    o.uses = oj.uses.iter().filter_map(|u| shift(u)).collect();
+    o.at = None;
+    o.inputs.clear();
+    o.state.clear();
+    o.millis = 0;
+    let what = if oj.status == "proved" { "proved there" } else { "not proved there" };
+    o.message = format!("the same code and contract as {}:{}, {what}", pj.line, pj.col);
+    o
 }
 
 fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
@@ -845,6 +907,8 @@ struct Solver {
     in_check: bool,
     /// Try a check the running solver gave up on once more in a fresh one.
     retry: bool,
+    /// For a short look: after this moment every check answers unknown.
+    deadline: Option<Instant>,
 }
 
 enum Answer {
@@ -866,7 +930,7 @@ impl Solver {
             .map_err(|e| format!("cannot start the SMT solver `{cmd}`: {e}. Install z3 (e.g. `apt install z3`, `brew install z3` or `pip install z3-solver`) or pass --solver"))?;
         let inp = child.stdin.take().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        let mut s = Solver { child, inp, out, log: log.then(String::new), cmd: cmd.to_string(), base: String::new(), in_check: false, retry: true };
+        let mut s = Solver { child, inp, out, log: log.then(String::new), cmd: cmd.to_string(), base: String::new(), in_check: false, retry: true, deadline: None };
         s.send("(set-option :produce-models true)")?;
         if let Some(l) = logic {
             s.send(&format!("(set-logic {l})"))?;
@@ -874,8 +938,18 @@ impl Solver {
         if let Some(ms) = quick {
             s.send(&format!("(set-option :timeout {ms})"))?;
             s.retry = false;
+            s.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms));
         }
         Ok(s)
+    }
+
+    /// Limit each check in the running session, but not in a fresh retry: a long
+    /// session can slow z3 down, and then a fresh one answers sooner.
+    fn session_timeout(&mut self, ms: u64) -> Result<(), String> {
+        self.in_check = true;
+        let r = self.send(&format!("(set-option :timeout {ms})"));
+        self.in_check = false;
+        r
     }
 
     fn send(&mut self, s: &str) -> Result<(), String> {
@@ -906,6 +980,9 @@ impl Solver {
 
     /// Is `goal` true whenever all `hyps` are? On a counterexample, the values of `show`.
     fn check(&mut self, hyps: &[String], goal: &str, show: &[String]) -> Result<Answer, String> {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(Answer::Unknown("the solver's short look ran out of time".into()));
+        }
         let r = self.check_here(hyps, goal, show)?;
         if let (Answer::Unknown(_), true) = (&r, self.retry) {
             // A long incremental session can slow the solver down; a fresh one with the
