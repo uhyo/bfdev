@@ -68,6 +68,11 @@ pub(super) fn smt_arr(s: &Setup, opt: &Options, o: &mut Outcome) {
         if narrowable && o.status != "proved" && !o.message.starts_with("cannot start the SMT solver") {
             // The coarse run's failure may come from what it forgot, so the narrow
             // run's answer is the one that counts.
+            o.at = None;
+            o.conditions = None;
+            o.uses.clear();
+            o.inputs.clear();
+            o.state.clear();
             smt_arr_run(s, opt, o, true);
         }
     }
