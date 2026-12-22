@@ -228,9 +228,13 @@ enum Command {
         /// Seconds the exhaustive method may spend on one contract.
         #[arg(long, default_value_t = 60.0)]
         timeout: f64,
-        /// SMT solver command that reads SMT-LIB 2 on stdin [default: $BFDEV_SOLVER or "z3 -in -t:20000"]
+        /// SMT solver command that reads SMT-LIB 2 on stdin [default: $BFDEV_SOLVER or "z3 -in -t:<ms>" from --smt-timeout]
         #[arg(long)]
         solver: Option<String>,
+        /// Seconds z3 may spend on one condition (for the default solver command). A
+        /// condition it gives up on is tried once more in a fresh solver.
+        #[arg(long, default_value_t = 20.0)]
+        smt_timeout: f64,
         /// Write each contract's SMT-LIB script to this directory.
         #[arg(long)]
         emit_smt: Option<PathBuf>,
@@ -1114,15 +1118,16 @@ fn main() {
         Command::Trace { file, sem, io, from_step, limit, lines } => cmd_trace(file, sem, io, *from_step, *limit, lines.as_deref(), j),
         Command::Profile { file, sem, io, top } => cmd_profile(file, sem, io, *top, j),
         Command::Test { paths, filter } => cmd_test(paths, filter.as_deref(), j),
-        Command::Prove { files, method, line, max_cases, max_steps, timeout, solver, emit_smt, cells, overflow } => {
+        Command::Prove { files, method, line, max_cases, max_steps, timeout, solver, smt_timeout, emit_smt, cells, overflow } => {
             let sem = Sem { cells: *cells, overflow: overflow.clone(), ..Sem::default() };
             let opt = prove::Options {
                 method: prove::Method::Auto,
                 max_cases: *max_cases,
                 max_steps: *max_steps,
-                solver: solver.clone().or_else(|| std::env::var("BFDEV_SOLVER").ok()).unwrap_or_else(|| "z3 -in -t:20000".to_string()),
+                solver: solver.clone().or_else(|| std::env::var("BFDEV_SOLVER").ok()).unwrap_or_else(|| format!("z3 -in -t:{}", (*smt_timeout * 1000.0).max(1.0) as u64)),
                 emit: emit_smt.clone(),
                 timeout: *timeout,
+                quick: None,
             };
             cmd_prove(files, method, *line, opt, &sem, j)
         }

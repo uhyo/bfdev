@@ -580,12 +580,16 @@ fn prove_loops_that_move_the_pointer() {
     let (v, code) = json(&["prove", "examples/contracts/strings.bf"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["proved"], 2);
-    // Without the terminator in the invariant, one pass may run past it.
-    let src = std::fs::read_to_string("examples/contracts/strings.bf").unwrap().replace(" @(old(next0(S)))=0", "");
-    let f = temp("strings-weak.bf", &src);
+    // Cells past the pointer keep their values, so the invariant needs less than the
+    // example states; but stepping two cells per pass can jump over the terminator.
+    let src = std::fs::read_to_string("examples/contracts/strings.bf").unwrap();
+    let weak = temp("strings-weak.bf", &src.replace(" @(old(next0(S)))=0", "").replace(" @p:old(next0(S))-1!=0", ""));
+    let (v, code) = json(&["prove", &weak]);
+    assert_eq!(code, 0, "{v}");
+    let f = temp("strings-bad.bf", &src.replace("[-]>  ", "[-]>> "));
     let (v, code) = json(&["prove", &f]);
     assert_eq!(code, 4, "{v}");
-    assert!(v["contracts"][1]["message"].as_str().unwrap().contains("may break the invariant `p<=old(next0(S))`"), "{v}");
+    assert!(v["contracts"][1]["message"].as_str().unwrap().contains("may break the invariant"), "{v}");
     // A scan over cells the contract does not name fails.
     let g = temp("scan-unnamed.bf", "{requires mark F reads @F:F+3}[>]{ensures p>=F}\n");
     let (v, code) = json(&["prove", &g, "--method", "smt"]);
@@ -607,5 +611,67 @@ fn prove_loops_that_move_the_pointer() {
     // A stride-3 scan needs no invariant either.
     let h = temp("scan3.bf", "{requires mark F reads @F:F+30 @F+30=0}[>>>]{ensures p>=F p<=F+30 (p-F)%3=0 @(p)=0}\n");
     let (v, code) = json(&["prove", &h]);
+    assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+fn prove_fixes_from_the_second_dogfooding_round() {
+    if !have_solver() {
+        eprintln!("skipped: z3 is not installed");
+        return;
+    }
+    // An inner contract inside an if-shaped loop keeps its ensures.
+    let f = temp("inner-in-if.bf", "{requires mark W @W+1=0 modifies @W:W+1}\n>+<\n>[-<\n{requires p=W modifies @W}\n+\n{ensures p=W @W=(old(@W)+1)%256}\n>]<\n{ensures p=W @W=(old(@W)+1)%256}\n");
+    let (v, code) = json(&["prove", &f, "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
+    let g = temp("inner-in-if-bad.bf", "{requires mark W @W+1=0 modifies @W:W+1}\n>+<\n>[-<\n{requires p=W modifies @W}\n+\n{ensures p=W @W=(old(@W)+1)%256}\n>]<\n{ensures p=W @W=(old(@W)+2)%256}\n");
+    let (v, code) = json(&["prove", &g, "--method", "smt"]);
+    assert_eq!(code, 4, "{v}");
+    // Counterexamples of the array method show cell values, not positions.
+    let h = temp("cex.bf", "{requires mark R @R+1=0 reads @R modifies @R+1:R+2}\n>+<[{invariant p>=R p<=R+1 (p=R)<=(@R+1=1) (p=R+1)<=(@R+1=0) decreases R+1-p}>-]\n{ensures @R+2=7}\n");
+    let (v, code) = json(&["prove", &h]);
+    assert_eq!(code, 4, "{v}");
+    let ins = v["contracts"][0]["inputs"].as_array().unwrap();
+    assert!(ins.iter().all(|i| i["value"].as_i64().unwrap() < 256), "{v}");
+    // A moving inner loop changes only the cells it can reach.
+    let k = temp("reach.bf", "{requires mark C @C+2=0 @C+3=0 modifies @C:C+3}\n[{invariant p=C @C+2=0 @C+3=0 decreases @C}\n  ->>+<\n  [{invariant @C+2=(p=C+1) @C+3=0 (p=C+1)+(p=C+2)=1 decreases C+2-p}>-]>\n  [{invariant @C+2=(p=C+2) @C+3=0 (p=C+2)+(p=C+3)=1 decreases C+3-p}->]\n  <<<\n]\n{ensures p=C @C=0 @C+2=0 @C+3=0}\n");
+    let (v, code) = json(&["prove", &k, "--method", "smt"]);
+    assert_eq!(code, 0, "{v}");
+    let m = temp("reach-bad.bf", "{requires mark S @S-1=0 @S+1=5 @S+2=0 modifies @S-1:S+2}\n+[{invariant p>=S p<=S+2 (p=S)<=(@S+1=5) @(S+2)=0 decreases S+2-p}[-]>]\n{ensures @S+1=5}\n");
+    let (v, code) = json(&["prove", &m]);
+    assert_eq!(code, 4, "{v}");
+}
+
+#[test]
+fn logic_operators_in_conditions() {
+    // && || => ! min max, at run time.
+    let f = temp("logic.bf", "{requires mark R @R!=0 @R+1=0 reads @R modifies @R+1:R+2}\n>+<[{invariant p>=R && p<=R+1 p=R=>@R+1=1 p=R+1 => (@R+1=0 && @R!=0) decreases R+1-p}>-]\n{ensures @R+1=0 max(@R,@R+1)=@R min(@R,3)<=3 !(@R+2!=old(@R+2)) (@R=0 || @R+1=0)}\n");
+    let (v, code) = json(&["run", &f, "--tape", "3,0,7"]);
+    assert_eq!(code, 0, "{v}");
+    let (v, code) = json(&["run", &f, "--tape", "0,0,7"]);
+    assert_eq!(code, 1, "{v}");
+    let (v, code) = json(&["check", &f]);
+    assert_eq!(code, 0, "{v}");
+    if have_solver() {
+        let (v, code) = json(&["prove", &f]);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["contracts"][0]["method"], "smt", "{v}");
+        let (v, code) = json(&["prove", &f, "--method", "exhaustive"]);
+        assert_eq!(code, 0, "{v}");
+        let g = temp("logic-bad.bf", "{requires mark R @R+1=0 reads @R modifies @R+1}\n{ensures @R=0 => @R+1=1}\n");
+        let (v, code) = json(&["prove", &g]);
+        assert_eq!(code, 4, "{v}");
+    }
+    // A bad formula is reported.
+    let h = temp("logic-err.bf", "{p=0 &&}\n");
+    let (_, code) = json(&["check", &h]);
+    assert_eq!(code, 5);
+}
+
+#[test]
+fn exhaustive_with_marks_set_outside_the_contract() {
+    // Marks the rest of the program uses must not upset the run of one contract.
+    let f = temp("slot.bf", "{mark W}\n>\n{requires mark C @C+1=0 modifies @C:C+1}\n[{invariant p=C @C+1+@C=old(@C)}->+<]\n{ensures p=C @C=0 @C+1=old(@C)}\n<{p=W}\n");
+    let (v, code) = json(&["prove", &f, "--method", "exhaustive"]);
     assert_eq!(code, 0, "{v}");
 }

@@ -33,6 +33,13 @@ pub struct Marks {
 }
 
 impl Marks {
+    /// Unset every mark but keep the slots, which compiled annotations refer to.
+    pub fn unset_all(&mut self) {
+        for v in self.vals.iter_mut() {
+            *v = None;
+        }
+    }
+
     /// The slot for a name, created if new (the mark stays unset).
     pub fn slot(&mut self, n: &str) -> u32 {
         if let Some(&s) = self.index.get(n) {
@@ -560,6 +567,13 @@ impl Machine {
             Expr::Neg(x) => self.value(x)?.checked_neg().ok_or("arithmetic overflow")?,
             Expr::Bin(op, a, b) => op.apply(self.value(a)?, self.value(b)?)?,
             Expr::Cmp(op, a, b) => op.apply(self.value(a)?, self.value(b)?) as i64,
+            Expr::Ite(c, a, b) => {
+                if self.value(c)? != 0 {
+                    self.value(a)?
+                } else {
+                    self.value(b)?
+                }
+            }
             Expr::Pos(a) => self.resolve(a)?,
             Expr::AtPos(x) => self.at(self.value(x)?) as i64,
             Expr::Next0(x) => {
@@ -670,6 +684,11 @@ impl Machine {
             }
             Expr::Neg(x) => self.cells_in(x, out),
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+                self.cells_in(a, out);
+                self.cells_in(b, out);
+            }
+            Expr::Ite(c, a, b) => {
+                self.cells_in(c, out);
                 self.cells_in(a, out);
                 self.cells_in(b, out);
             }

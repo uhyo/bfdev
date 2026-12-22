@@ -1,0 +1,126 @@
+# Each routine of lib16.bf run on its own (from/until), with W at cell 0.
+program = "lib16.bf"
+
+[[case]]
+name = "inc16: 255 -> 256"
+from = "===== inc16"
+until = "===== dec16"
+marks = { W = 0 }
+tape_at = { al = 255, ah = 0 }
+expect_at = { al = 0, ah = 1, t = 0, u = 0 }
+expect_ptr = 0
+
+[[case]]
+name = "inc16: 65535 -> 0"
+from = "===== inc16"
+until = "===== dec16"
+marks = { W = 0 }
+tape_at = { al = 255, ah = 255 }
+expect_at = { al = 0, ah = 0 }
+
+[[case]]
+name = "dec16: 256 -> 255, no borrow"
+from = "===== dec16"
+until = "===== add16"
+marks = { W = 0 }
+tape_at = { al = 0, ah = 1 }
+expect_at = { al = 255, ah = 0, f = 0 }
+expect_ptr = 0
+
+[[case]]
+name = "dec16: 0 -> 65535, borrow"
+from = "===== dec16"
+until = "===== add16"
+marks = { W = 0 }
+tape_at = { al = 0, ah = 0 }
+expect_at = { al = 255, ah = 255, f = 1 }
+
+[[case]]
+name = "add16: 1000 + 2000 = 3000"
+from = "===== add16"
+until = "===== sub16"
+marks = { W = 0 }
+tape_at = { al = 232, ah = 3, bl = 208, bh = 7 }
+expect_at = { al = 184, ah = 11, bl = 208, bh = 7, s = 0 }
+expect_ptr = 0
+
+[[case]]
+name = "add16: 65535 + 2 wraps to 1"
+from = "===== add16"
+until = "===== sub16"
+marks = { W = 0 }
+tape_at = { al = 255, ah = 255, bl = 2, bh = 0 }
+expect_at = { al = 1, ah = 0 }
+
+[[case]]
+name = "sub16: 3000 - 1000 = 2000, no borrow"
+from = "===== sub16"
+until = "===== cmp16"
+marks = { W = 0 }
+tape_at = { al = 184, ah = 11, bl = 232, bh = 3 }
+expect_at = { al = 208, ah = 7, bl = 232, bh = 3, f = 0, s = 0 }
+expect_ptr = 0
+
+[[case]]
+name = "sub16: 1 - 2 = 65535, borrow"
+from = "===== sub16"
+until = "===== cmp16"
+marks = { W = 0 }
+tape_at = { al = 1, bl = 2 }
+expect_at = { al = 255, ah = 255, f = 1 }
+
+[[case]]
+name = "sub16: 300 - 300 = 0"
+from = "===== sub16"
+until = "===== cmp16"
+marks = { W = 0 }
+tape_at = { al = 44, ah = 1, bl = 44, bh = 1 }
+expect_at = { al = 0, ah = 0, f = 0 }
+
+[[case]]
+name = "cmp16: 511 < 512"
+from = "===== cmp16"
+until = "===== copy16"
+marks = { W = 0 }
+tape_at = { al = 255, ah = 1, bl = 0, bh = 2 }
+expect_at = { al = 255, ah = 1, bl = 0, bh = 2, f = 1 }
+expect_ptr = 0
+
+[[case]]
+name = "cmp16: 512 < 512 is false"
+from = "===== cmp16"
+until = "===== copy16"
+marks = { W = 0 }
+tape_at = { al = 0, ah = 2, bl = 0, bh = 2 }
+expect_at = { f = 0, al = 0, ah = 2 }
+
+[[case]]
+name = "copy16: 4660"
+from = "===== copy16"
+until = "===== nz16"
+marks = { W = 0 }
+tape_at = { al = 0x34, ah = 0x12 }
+expect_at = { al = 0x34, ah = 0x12, bl = 0x34, bh = 0x12, t = 0 }
+expect_ptr = 0
+
+[[case]]
+name = "nz16: 256 is not zero"
+from = "===== nz16"
+marks = { W = 0 }
+tape_at = { bl = 0, bh = 1 }
+expect_at = { g = 1, bl = 0, bh = 1 }
+expect_ptr = 0
+
+[[case]]
+name = "nz16: 0"
+from = "===== nz16"
+marks = { W = 0 }
+expect_at = { g = 0 }
+
+[[case]]
+name = "inc16: requires t = 0"
+from = "===== inc16"
+until = "===== dec16"
+marks = { W = 0 }
+tape_at = { t = 1 }
+expect_error = "assert_failed"

@@ -54,20 +54,38 @@ pub(super) struct Arr<'a> {
     pending: Option<Vec<(String, String, i64)>>,
     /// First-zero searches already made: (tape, start, stride) -> position.
     zeros: HashMap<(String, String, i64), String>,
+    /// Limit what a moving loop may change to the cells its passes reach.
+    narrow: bool,
+    /// Whether some loop could have been limited that way.
+    narrowable: bool,
 }
 
 pub(super) fn smt_arr(s: &Setup, opt: &Options, o: &mut Outcome) {
+    // First the cheaper encoding: a loop that moves the pointer may change any cell
+    // the contract may change. When that is not enough, a second run limits each such
+    // loop to the cells its passes can reach, which is more precise but often slower.
+    if let Some(narrowable) = smt_arr_run(s, opt, o, false) {
+        if narrowable && o.status != "proved" && !o.message.starts_with("cannot start the SMT solver") {
+            // The coarse run's failure may come from what it forgot, so the narrow
+            // run's answer is the one that counts.
+            smt_arr_run(s, opt, o, true);
+        }
+    }
+}
+
+/// One run of the array method. Some(true) when a moving loop could be narrowed.
+fn smt_arr_run(s: &Setup, opt: &Options, o: &mut Outcome, narrow: bool) -> Option<bool> {
     o.method = "smt";
-    let sv = match Solver::start(&opt.solver, opt.emit.is_some(), None) {
+    let sv = match Solver::start(&opt.solver, opt.emit.is_some(), None, opt.quick) {
         Ok(sv) => sv,
         Err(e) => {
             o.message = e;
-            return;
+            return None;
         }
     };
     let Some(ew) = expr_width(s) else {
         o.message = "values in the conditions may grow beyond 62 bits, which prove does not handle".into();
-        return;
+        return None;
     };
     let mut z = Arr {
         s,
@@ -90,14 +108,18 @@ pub(super) fn smt_arr(s: &Setup, opt: &Options, o: &mut Outcome) {
         mod_spans: Vec::new(),
         pending: None,
         zeros: HashMap::new(),
+        narrow,
+        narrowable: false,
     };
     let r = z.run();
     if let (Some(dir), Some(log)) = (&opt.emit, z.sv.log.as_ref()) {
         let _ = std::fs::create_dir_all(dir);
         let stem = std::path::Path::new(&s.p.name).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        let _ = std::fs::write(dir.join(format!("{stem}-{}-{}-arrays.smt2", s.req.pos.line, s.req.pos.col)), log);
+        let tag = if narrow { "-narrow" } else { "" };
+        let _ = std::fs::write(dir.join(format!("{stem}-{}-{}-arrays{tag}.smt2", s.req.pos.line, s.req.pos.col)), log);
     }
     finish(o, r, z.vcs, &z.used);
+    Some(z.narrowable)
 }
 
 /// Fill in an outcome from an SMT run (shared with the offset method's wording).
@@ -205,6 +227,15 @@ impl<'a> Arr<'a> {
     }
 
     /// `x` is a cell the contract may change.
+    /// The cells the contract may change, when they are a fixed list (no spans).
+    fn static_mods(&self) -> Option<Vec<i64>> {
+        match &self.mod_pts {
+            Some(m) if self.mod_spans.is_empty() => Some(m.iter().copied().collect()),
+            None if self.spans.is_empty() => Some(self.pts.iter().copied().collect()),
+            _ => None,
+        }
+    }
+
     fn in_mods(&self, x: &str) -> String {
         let Some(m) = &self.mod_pts else { return self.in_frame(x) };
         let mut parts: Vec<String> = m.iter().map(|o| format!("(= {x} (bvadd {} {}))", self.p0, self.e(*o))).collect();
@@ -400,6 +431,11 @@ impl<'a> Arr<'a> {
                 let (x, y) = (self.term(a, st, at)?, self.term(b, st, at)?);
                 format!("(ite {} {} {})", smt_cmp(*op, &x, &y), bv(1, w), bv(0, w))
             }
+            Expr::Ite(c, a, b) => {
+                let t = self.test(c, st, at)?;
+                let (x, y) = (self.term(a, st, at)?, self.term(b, st, at)?);
+                format!("(ite {t} {x} {y})")
+            }
             Expr::OldRef(k) => match self.olds.last().and_then(|o| o.get(*k as usize)) {
                 Some(t) => t.clone(),
                 None => return Err(unknown("old(...) has no saved value here", at)),
@@ -461,7 +497,26 @@ impl<'a> Arr<'a> {
     }
 
     /// A condition; ranges become quantified formulas (or a list when short and fixed).
+    /// An expression as an SMT boolean: true when it is non-zero.
+    fn test(&mut self, e: &Expr, st: &ASt, at: Pos) -> Result<String, Stop> {
+        Ok(match e {
+            Expr::Int(v) => (if *v != 0 { "true" } else { "false" }).into(),
+            Expr::Cmp(op, a, b) => {
+                let (x, y) = (self.term(a, st, at)?, self.term(b, st, at)?);
+                smt_cmp(*op, &x, &y)
+            }
+            Expr::Ite(c, a, b) => format!("(ite {} {} {})", self.test(c, st, at)?, self.test(a, st, at)?, self.test(b, st, at)?),
+            _ => {
+                let t = self.term(e, st, at)?;
+                format!("(not (= {t} {}))", bv(0, self.ew))
+            }
+        })
+    }
+
     fn cond(&mut self, c: &Cond, st: &ASt, at: Pos, check_reads: bool) -> Result<String, Stop> {
+        if let (Lhs::Expr(e @ Expr::Ite(..)), CmpOp::Ne, Expr::Int(0)) = (&c.lhs, c.op, &c.rhs) {
+            return self.test(e, st, at);
+        }
         let r = self.term(&c.rhs, st, at)?;
         let es = self.esort();
         let r = self.def(r, &es)?;
@@ -794,7 +849,10 @@ impl<'a> Arr<'a> {
         }
         let x = self.pos(&sb.ptr);
         let once = self.sv.check(&self.hyps, &format!("(= (select {} {x}) {z})", sb.tape), &[]).map_err(|e| self.io(e))?;
+        // Facts the body added (an inner contract's ensures, say) hold when the loop ran.
+        let added: Vec<String> = self.hyps[saved.len() + 1..].iter().map(|h| format!("(=> {taken} {h})")).collect();
         self.hyps = saved;
+        self.hyps.extend(added);
         if !matches!(once, Answer::Valid) {
             return Err(unknown(
                 format!("the loop at {}:{} needs an {{invariant ...}} right after its `[`: prove cannot tell how many times it runs", pos.line, pos.col),
@@ -823,7 +881,43 @@ impl<'a> Arr<'a> {
                     self.wr(&mut h, &p, v)?;
                 }
             }
+            Some((w, d)) if self.narrow => {
+                // Each pass starts d cells after the last one and writes at w relative
+                // to its start, so only cells between the first pass's and the last
+                // pass's writes can change; the rest keep their values.
+                let (a, es, d) = (self.asort(), self.esort(), *d);
+                let pb = self.fresh("P", &es)?;
+                let entry = self.pos(&st.ptr);
+                self.hyps.push(if d > 0 { self.le(&entry, &pb) } else { self.le(&pb, &entry) });
+                if let (Some(lo), Some(hi)) = (w.iter().next(), w.iter().next_back()) {
+                    let (first, last) = if d > 0 {
+                        (format!("(bvadd {entry} {})", self.e(*lo)), format!("(bvadd {pb} {})", self.e(hi - d)))
+                    } else {
+                        (format!("(bvadd {pb} {})", self.e(lo - d)), format!("(bvadd {entry} {})", self.e(*hi)))
+                    };
+                    if let Some(pts) = self.static_mods() {
+                        // A few fixed cells: no quantifier needed.
+                        let cs = self.csort();
+                        let mut t = st.tape.clone();
+                        for o in pts {
+                            let x = format!("(bvadd {} {})", self.p0, self.e(o));
+                            let v = self.fresh("h", &cs)?;
+                            let inr = format!("(and {} {})", self.le(&first, &x), self.le(&x, &last));
+                            t = format!("(store {t} {x} (ite {inr} {v} (select {} {x})))", st.tape);
+                        }
+                        h.tape = self.def(t, &a)?;
+                    } else {
+                        let fresh = self.fresh("H", &a)?;
+                        let i = self.qvar();
+                        let inm = self.in_mods(&i);
+                        let range = format!("(and {} {})", self.le(&first, &i), self.le(&i, &last));
+                        h.tape = self.def(format!("(lambda (({i} {es})) (ite (and {inm} {range}) (select {fresh} {i}) (select {} {i})))", st.tape), &a)?;
+                    }
+                }
+                h.ptr = Pt { base: pb, off: 0 };
+            }
             _ => {
+                self.narrowable |= matches!(shape, Some((w, d)) if *d != 0 && !w.is_empty());
                 let a = self.asort();
                 let es = self.esort();
                 let fresh = self.fresh("H", &a)?;

@@ -67,6 +67,7 @@ side is an integer expression:
 | `F` | the position recorded by `{mark F}` (when `F` is not a layout name) |
 | `@(e)` | the cell at the position e, e.g. `@(next0(F))` |
 | `next0(e)`, `prev0(e)` | the position of the first zero cell at or right of / at or left of position e |
+| `min(a,b)`, `max(a,b)` | the smaller / larger of two values |
 | `steps`, `out` | steps so far, output bytes so far |
 | `read` | input bytes read so far |
 | `last` | the byte the last `,` read (-1 at the end of the input) |
@@ -77,8 +78,12 @@ infinity, so `p%9` is never negative). `@F+3` is the cell at F+3; write `(@F)+3`
 3 to the cell at F.
 
 Operators are `=` (or `==`), `!=`, `<`, `<=`, `>`, `>=`. Inside parentheses a
-comparison is a value, 1 if true and 0 if false, so `{(flag=0) <= (@-14=1)}` says "if
-flag is 0 then @-14 is 1". As a special left side,
+comparison is a value, 1 if true and 0 if false. Comparisons combine with `&&`, `||`,
+`=>` (implies) and `!(...)`, so `{flag=0 => @-14=1}` says "if flag is 0 then @-14 is
+1" and `{p=F || p=F+1}` that the pointer is at one of two places; `&&` binds tighter
+than `||`, which binds tighter than `=>`. Prefer these to sums and products of 0/1
+values such as `(a=1)*(b=2)`: they mean the same, but the solver handles them far
+better. As a special left side,
 `@A:B` checks every cell from A to B, each written as above (`@5:9`, `@+1:+8`,
 `@F+1:F+8`). The ends may also be position expressions, as in `@F:p-1` (from F up to
 just before the pointer) or `@F:next0(F)-1` (the whole string at F); when the end is
@@ -95,9 +100,11 @@ Examples:
 {op + cl <= 1}              // at most one of two flags is set
 {@1 = @4*10 + @3}           // n = 10*(n/10) + n%10 after a divmod
 {last='\n' (c=0)+(c=1)=1}    // just read a newline; the cell is a 0/1 flag
+{p=G => @G+1:G+3=0}          // when at G, the next three cells are clear
+{max(@A,@A+1)=@A+1}         // the second cell is the larger
 ```
 
-`p`, `c`, `read`, `last`, `steps`, `out`, `nowrap`, `wrap`, `next0`, `prev0` and the
+`p`, `c`, `read`, `last`, `steps`, `out`, `nowrap`, `wrap`, `next0`, `prev0`, `min`, `max` and the
 contract words (`requires`, `ensures`, `invariant`, `modifies`, `reads`, `decreases`,
 `old`) are reserved and cannot be layout or mark
 names. `check` reports a name that is neither a layout name nor set by any `{mark}`.
@@ -231,9 +238,17 @@ There are two methods. `--method auto` (the default) picks one per contract.
 | `exhaustive` | Runs the code once for every value of the cells the contract names, keeping the inputs the `requires` allows. With 8-bit cells this is a complete proof, termination included, for routines with two or three free cells. A cell fixed with `x=0` in the `requires` counts as one value; `x<=25` narrows it. | Any code, including loops that move the pointer. Needs no invariants. |
 | `smt` | Runs the code symbolically and asks an SMT solver (z3) to show every condition for all values at once. | Routines with many input cells, or loops that run a long time. Needs an `{invariant}` on loops that are not simple. |
 
-`auto` uses `smt` first when the contract's loops have invariants or it has contracts
-inside it, and otherwise `exhaustive` when the inputs fit in `--max-cases` (default
-1,048,576). If `smt` cannot decide, `auto` falls back to `exhaustive`.
+`auto` runs a contract with at most 4,096 inputs and no loop invariants or contracts
+inside it with `exhaustive`. Every other contract goes to `smt` first, which is
+usually far faster; if `smt` cannot decide, `auto` falls back to `exhaustive` when the
+inputs fit in `--max-cases` (default 1,048,576), and the message says what the solver
+could not decide. When that fallback is possible, the solver only gets a short look
+(3 seconds per condition) before it.
+
+z3 gets 20 seconds per condition (`--smt-timeout`). A condition it gives up on is
+tried once more in a fresh solver, racing two configurations, since a long session
+can slow the solver down. A hard condition may still need a longer timeout, e.g.
+`--smt-timeout 60`.
 
 With `smt`, each loop is handled in one of three ways:
 
@@ -267,16 +282,17 @@ array and the pointer an unknown position.
 ```bf
 // Clear a zero-terminated string at S.
 {requires mark S modifies @S:next0(S)}
-[{invariant p>=S p<=old(next0(S)) @S:p-1=0 @p:old(next0(S))-1!=0 @(old(next0(S)))=0 decreases old(next0(S))-p}
+[{invariant p>=S p<=old(next0(S)) @S:p-1=0 decreases old(next0(S))-p}
   [-]>
 ]
 {ensures p=old(next0(S)) @S:p-1=0}
 ```
 
-The invariant says that before each pass everything from S up to the pointer is 0,
-the rest of the string is still non-zero, and the terminator is still 0. Leave out
-the last part and prove reports that one pass may break `p<=old(next0(S))`: without
-it, nothing stops the loop from clearing the terminator and running on.
+The invariant says that before each pass the pointer is inside the string and
+everything from S up to it is 0. It need not say that the rest of the string is
+untouched: each pass writes only the cell it starts on, so prove knows that the cells
+from the pointer on still hold their old values, terminator included. Change the
+body to `[-]>>` and prove reports that one pass may break `p<=old(next0(S))`.
 
 A range whose length depends on the input, like `@S:next0(S)`, cannot be tried
 input by input, so such contracts use only `smt`. The array method's conditions are

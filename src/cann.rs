@@ -30,6 +30,7 @@ pub enum CExpr {
     Neg(Box<CExpr>),
     Bin(BinOp, Box<CExpr>, Box<CExpr>),
     Cmp(CmpOp, Box<CExpr>, Box<CExpr>),
+    Ite(Box<CExpr>, Box<CExpr>, Box<CExpr>),
     Slow(Expr),
 }
 
@@ -107,6 +108,7 @@ impl Ctx<'_> {
             Expr::Neg(x) => CExpr::Neg(Box::new(self.expr(x))),
             Expr::Bin(op, a, b) => CExpr::Bin(*op, Box::new(self.expr(a)), Box::new(self.expr(b))),
             Expr::Cmp(op, a, b) => CExpr::Cmp(*op, Box::new(self.expr(a)), Box::new(self.expr(b))),
+            Expr::Ite(c, a, b) => CExpr::Ite(Box::new(self.expr(c)), Box::new(self.expr(a)), Box::new(self.expr(b))),
             Expr::Old(_) | Expr::OldRef(_) | Expr::Pos(_) | Expr::Next0(_) | Expr::Prev0(_) | Expr::AtPos(_) => CExpr::Slow(e.clone()),
         }
     }
@@ -163,6 +165,13 @@ fn value(m: &Machine, e: &CExpr) -> Option<i64> {
         CExpr::Neg(x) => value(m, x)?.checked_neg()?,
         CExpr::Bin(op, a, b) => op.apply(value(m, a)?, value(m, b)?).ok()?,
         CExpr::Cmp(op, a, b) => op.apply(value(m, a)?, value(m, b)?) as i64,
+        CExpr::Ite(c, a, b) => {
+            if value(m, c)? != 0 {
+                value(m, a)?
+            } else {
+                value(m, b)?
+            }
+        }
         CExpr::Slow(e) => m.value(e).ok()?,
     })
 }

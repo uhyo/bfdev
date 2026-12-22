@@ -1,0 +1,151 @@
+# Tests for hexnums.bf and its routines. Run with: bfdev test examples/hexnums
+program = "hexnums.bf"
+
+[[case]]
+name = "hexnums: the example"
+input = "7 255\n42 256 0"
+output = "07\nFF\n2A\nERR\n00\n"
+
+[[case]]
+name = "hexnums: empty input"
+input = ""
+output = ""
+
+[[case]]
+name = "hexnums: only separators"
+input = " \t\r\n  \n"
+output = ""
+
+[[case]]
+name = "hexnums: separators of every kind, trailing newline"
+input = "  12\t\t34 \r\n"
+output = "0C\n22\n"
+
+[[case]]
+name = "hexnums: leading zeros and big numbers"
+input = "0000255 1000 99999999999 0 00000000000000000000"
+output = "FF\nERR\nERR\n00\n00\n"
+
+[[case]]
+name = "hexnums: edges around 255"
+input = "254 255 256 257 260 300 2550 2559 2560"
+output = "FE\nFF\nERR\nERR\nERR\nERR\nERR\nERR\nERR\n"
+
+[[case]]
+name = "hexnums: wraps to a small value but still ERR"
+input = "512 768 65536 25600"
+output = "ERR\nERR\nERR\nERR\n"
+
+[[case]]
+name = "hexnums: every hex digit"
+input = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 160 171 188 205 222 239 240"
+output = "01\n02\n03\n04\n05\n06\n07\n08\n09\n0A\n0B\n0C\n0D\n0E\n0F\n10\nA0\nAB\nBC\nCD\nDE\nEF\nF0\n"
+
+[[case]]
+name = "hexnums: one number, no newline"
+input = "200"
+output = "C8\n"
+
+[[case]]
+name = "hexnums: a letter in a number breaks parse's requires"
+input = "12a"
+expect_error = "assert_failed"
+
+# Routines on their own, with the contracts checked on the way.
+
+[[case]]
+name = "mul10add: 25*10+5 = 255, no overflow"
+program = "mul10add.bf"
+tape = [25, 5, 0]
+expect_tape = [255, 0, 0, 0, 0, 0, 0]
+expect_ptr = 0
+
+[[case]]
+name = "mul10add: 25*10+6 = 256 wraps to 0 and sets f"
+program = "mul10add.bf"
+tape = [25, 6, 0]
+expect_tape = [0, 0, 1, 0, 0, 0, 0]
+
+[[case]]
+name = "mul10add: f stays set"
+program = "mul10add.bf"
+tape = [3, 4, 1]
+expect_tape = [34, 0, 1, 0, 0, 0, 0]
+
+[[case]]
+name = "parse: 0255"
+program = "parse3.bf"
+tape = [0, 0, 0, 0, 0, 0, 0, 48, 50, 53, 53]
+ptr = 7
+expect_tape = [0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0]
+expect_ptr = 11
+
+[[case]]
+name = "parse: 256 gives 0 with the flag"
+program = "parse3.bf"
+tape = [0, 0, 0, 0, 0, 0, 0, 50, 53, 54]
+ptr = 7
+expect_tape = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+expect_ptr = 10
+
+[[case]]
+name = "parse: 9"
+program = "parse.bf"
+tape = [0, 0, 0, 0, 0, 0, 0, 57]
+ptr = 7
+expect_tape = [0, 9, 0, 0, 0, 0, 0, 0]
+expect_ptr = 8
+
+[[case]]
+name = "hex: 171 = AB"
+program = "hex.bf"
+tape = [171]
+expect_at = { hi = 65, lo = 66 }
+rest_zero = true
+expect_ptr = 0
+
+[[case]]
+name = "nibble: 12 is C"
+program = "nibble.bf"
+tape = [12]
+expect_at = { ch = 67 }
+rest_zero = true
+
+[[case]]
+name = "step: a digit is kept"
+program = "step.bf"
+tape = [55]
+expect_tape = [55, 1, 0, 0, 0, 0, 0, 0]
+expect_ptr = 1
+
+[[case]]
+name = "step: tab ends the token"
+program = "step.bf"
+tape = [9]
+expect_tape = [0, 0, 0, 0, 0, 0, 0, 0]
+expect_ptr = 0
+
+[[case]]
+name = "step: end of input sets e"
+program = "step.bf"
+tape = [0]
+expect_at = { e = 1 }
+rest_zero = true
+expect_ptr = 0
+
+[[case]]
+name = "main: parse and print part on a prepared token"
+from = "if the token is not empty"
+until = "go = not e"
+marks = { G = 0 }
+tape = [0, 0, 0, 0, 0, 0, 0, 0, 49, 55, 49]
+ptr = 8
+output = "AB\n"
+expect_ptr = 11
+rest_zero = true
+expect_tape = []
+
+[[case]]
+name = "hexnums: 300 numbers with mixed separators (generated)"
+input_file = "many300.txt"
+output_file = "many300.out"

@@ -11,12 +11,12 @@
 {ensures p=S-1}
 >
 
-// Clear the string. The invariant says what holds before each pass: everything
-// from S up to the pointer is 0, the rest of the string is still non-zero, and the
-// terminator (the first zero after S when the routine starts) is still there.
-// `decreases` is the distance left, so the loop finishes.
+// Clear the string. The invariant says what holds before each pass: the pointer is
+// inside the string and everything from S up to it is 0. Each pass writes only the
+// cell it starts on, so prove knows the rest of the string and the terminator are
+// untouched. `decreases` is the distance left, so the loop finishes.
 {requires mark S modifies @S:next0(S)}
-[{invariant p>=S p<=old(next0(S)) @S:p-1=0 @p:old(next0(S))-1!=0 @(old(next0(S)))=0 decreases old(next0(S))-p}
+[{invariant p>=S p<=old(next0(S)) @S:p-1=0 decreases old(next0(S))-p}
   [-]>                // clear this character and step right
 ]
 {ensures p=old(next0(S)) @S:p-1=0}

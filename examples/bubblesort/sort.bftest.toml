@@ -1,0 +1,128 @@
+# Runs of the compare-and-swap, one bubble pass and the sorting program. The
+# contracts are checked on every run; the proofs are `bfdev prove *.bf`.
+
+[[case]]
+name = "cas: 200 7 swaps"
+program = "cas.bf"
+tape = [200, 7]
+expect_tape = [7, 200, 0, 0, 0, 0]
+rest_zero = true
+expect_ptr = 0
+
+[[case]]
+name = "cas: 7 200 stays"
+program = "cas.bf"
+tape = [7, 200]
+expect_tape = [7, 200, 0, 0, 0, 0]
+rest_zero = true
+
+[[case]]
+name = "cas: equal"
+program = "cas.bf"
+tape = [42, 42]
+expect_tape = [42, 42]
+rest_zero = true
+
+[[case]]
+name = "cas: 255 0"
+program = "cas.bf"
+tape = [255, 0]
+expect_tape = [0, 255]
+rest_zero = true
+
+[[case]]
+name = "cas: 0 0"
+program = "cas.bf"
+tape = [0, 0]
+expect_tape = [0, 0]
+rest_zero = true
+
+[[case]]
+name = "cas: needs zero temps"
+program = "cas.bf"
+tape = [1, 2, 0, 0, 5]
+expect_error = "assert_failed"
+
+[[case]]
+name = "pass: largest ends last, with duplicates"
+program = "pass.bf"
+tape = [0, 5,0,0, 9,0,0, 1,0,0, 9,0,0, 3,0,0, 200,0,0, 7,0,0, 4]
+ptr = 1
+expect_tape = [0, 5,0,0, 1,0,0, 9,0,0, 3,0,0, 9,0,0, 7,0,0, 4,0,0, 200,0,0]
+rest_zero = true
+expect_ptr = 1
+
+[[case]]
+name = "pass: already sorted stays"
+program = "pass.bf"
+tape = [0, 1,0,0, 2,0,0, 3,0,0, 4,0,0, 5,0,0, 6,0,0, 7,0,0, 8]
+ptr = 1
+expect_tape = [0, 1,0,0, 2,0,0, 3,0,0, 4,0,0, 5,0,0, 6,0,0, 7,0,0, 8,0,0]
+rest_zero = true
+
+[[case]]
+name = "sort: hello!"
+program = "sort.bf"
+input = "hello!"
+output = "!ehllo"
+
+[[case]]
+name = "sort: 8 bytes reversed"
+program = "sort.bf"
+input = "hgfedcba"
+output = "abcdefgh"
+
+[[case]]
+name = "sort: more than 8 bytes, only the first 8 count"
+program = "sort.bf"
+input = "zyxwvutsrqp"
+output = "stuvwxyz"
+expect_read = 8
+
+[[case]]
+name = "sort: duplicates"
+program = "sort.bf"
+input = "babababa"
+output = "aaaabbbb"
+
+[[case]]
+name = "sort: all the same"
+program = "sort.bf"
+input = "qqqqq"
+output = "qqqqq"
+
+[[case]]
+name = "sort: one byte"
+program = "sort.bf"
+input = "x"
+output = "x"
+
+[[case]]
+name = "sort: two bytes"
+program = "sort.bf"
+input = "ba"
+output = "ab"
+
+[[case]]
+name = "sort: empty input"
+program = "sort.bf"
+input = ""
+output = ""
+
+[[case]]
+name = "sort: extreme bytes"
+program = "sort.bf"
+input_bytes = [255, 1, 128, 255, 2, 1, 127]
+output_bytes = [1, 1, 2, 127, 128, 255, 255]
+
+[[case]]
+name = "sort: digits with duplicates"
+program = "sort.bf"
+input = "31415926"
+output = "11234569"
+
+[[case]]
+name = "sort: a 0 byte counts as no byte"
+program = "sort.bf"
+input_bytes = [3, 0, 1, 2]
+output_bytes = [1, 2, 3]
