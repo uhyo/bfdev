@@ -21,6 +21,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
+mod arr;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
     Auto,
@@ -103,6 +105,11 @@ struct Setup<'a> {
     /// Cells the requires fixes to one value, and simple bounds.
     pinned: HashMap<i64, i64>,
     bounds: HashMap<i64, (i64, i64)>,
+    /// Ranges in the requires whose ends are expressions (`@F:next0(F)-1!=0`): also
+    /// part of the frame, with ends evaluated when the contract starts.
+    spans: Vec<(Expr, Expr)>,
+    /// `modifies @F:next0(F)`: ranges whose ends are expressions.
+    mod_spans: Vec<(Expr, Expr)>,
 }
 
 type Err = (String, Option<Pos>);
@@ -130,7 +137,14 @@ impl<'a> Setup<'a> {
             modifies: None,
             pinned: HashMap::new(),
             bounds: HashMap::new(),
+            spans: Vec::new(),
+            mod_spans: req.modifies_spans.clone(),
         };
+        for c in &req.conds {
+            if let Lhs::Span(a, b) = &c.lhs {
+                s.spans.push((a.clone(), b.clone()));
+            }
+        }
         // `p=F+3` places a mark set before the contract: F is 3 cells left of the start.
         for c in &req.conds {
             if let (Lhs::Expr(Expr::Ptr), CmpOp::Eq) = (&c.lhs, c.op) {
@@ -159,6 +173,14 @@ impl<'a> Setup<'a> {
         for e in &req.olds {
             s.cells_of_expr(e, true, &mut cells).map_err(|m| (m, at))?;
         }
+        for (a, b) in &req.reads {
+            let (x, y) = (s.start_addr(a, true).map_err(|m| (m, at))?, s.start_addr(b, true).map_err(|m| (m, at))?);
+            if y < x || y - x > 4096 {
+                return Err((format!("`reads` range @{x}..@{y} is too large or reversed"), at));
+            }
+            cells.extend(x..=y);
+        }
+        s.spans.extend(req.reads_spans.iter().cloned());
         if let Some(list) = &req.modifies {
             let mut set = BTreeSet::new();
             for (a, b) in list {
@@ -189,6 +211,7 @@ impl<'a> Setup<'a> {
                     Some(o) => vec![o],
                     None => continue,
                 },
+                Lhs::Span(..) => continue,
             };
             for o in offs {
                 let b = s.bounds.entry(o).or_insert((0, cfg.mask() as i64));
@@ -222,6 +245,7 @@ impl<'a> Setup<'a> {
                         let l = match &c.lhs {
                             Lhs::Expr(e) => s.degree(e, olds),
                             Lhs::Range(..) => Some(0),
+                            Lhs::Span(a, b) => (s.degree(a, olds) == Some(1) && s.degree(b, olds) == Some(1)).then_some(0),
                         };
                         if l.is_none() || l != s.degree(&c.rhs, olds) {
                             return Err((
@@ -266,6 +290,24 @@ impl<'a> Setup<'a> {
                 }
             }
             Expr::OldRef(k) => self.degree(olds.get(*k as usize)?, olds)?,
+            Expr::Pos(a) => {
+                if a.base == Base::Abs {
+                    return None;
+                }
+                1
+            }
+            Expr::Next0(x) | Expr::Prev0(x) => {
+                if self.degree(x, olds)? != 1 {
+                    return None;
+                }
+                1
+            }
+            Expr::AtPos(x) => {
+                if self.degree(x, olds)? != 1 {
+                    return None;
+                }
+                0
+            }
             Expr::Old(x) => self.degree(x, olds)?,
             Expr::Neg(x) => -self.degree(x, olds)?,
             Expr::Bin(op, a, b) => {
@@ -330,6 +372,7 @@ impl<'a> Setup<'a> {
                 out.extend(x..=y);
             }
             Lhs::Expr(e) => self.cells_of_expr(e, start, out)?,
+            Lhs::Span(..) => {}
         }
         self.cells_of_expr(&c.rhs, start, out)
     }
@@ -489,7 +532,7 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
                 matches!(p.ops[i].kind, OpKind::Assert(a) if matches!(p.annots[a as usize].kind, AnnKind::Invariant | AnnKind::Requires))
             });
             if opt.method == Method::Auto && has_inv {
-                smt(&s, opt, &mut o);
+                smt_any(&s, opt, &mut o);
                 done = o.status != "unknown";
                 if !done {
                     let why = std::mem::take(&mut o.message);
@@ -508,6 +551,11 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
             if !done && opt.method != Method::Smt {
                 match exhaustive(&s, opt, &mut o) {
                     Ok(()) => done = true,
+                    Err(u128::MAX) if opt.method == Method::Exhaustive => {
+                        o.message =
+                            "the contract names a range whose length depends on the input, so its inputs cannot all be tried; use --method smt".into();
+                        done = true;
+                    }
                     Err(n) if opt.method == Method::Exhaustive => {
                         o.message = format!(
                             "{} inputs would have to be tried, more than --max-cases {}; use --method smt",
@@ -520,7 +568,7 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
                 }
             }
             if !done {
-                smt(&s, opt, &mut o);
+                smt_any(&s, opt, &mut o);
             }
         }
     }
@@ -544,6 +592,10 @@ fn group(n: u128) -> String {
 
 /// Ok when it ran (o is filled in); Err(number of inputs) when there are too many.
 fn exhaustive(s: &Setup, opt: &Options, o: &mut Outcome) -> Result<(), u128> {
+    if !s.spans.is_empty() || !s.mod_spans.is_empty() {
+        // The number of cells depends on the input: there is no finite list to try.
+        return Err(u128::MAX);
+    }
     let p = s.p;
     let max = s.cfg.mask() as i64;
     let offs: Vec<i64> = s.frame.keys().copied().collect();
@@ -749,7 +801,7 @@ enum Answer {
 }
 
 impl Solver {
-    fn start(cmd: &str, log: bool) -> Result<Solver, String> {
+    fn start(cmd: &str, log: bool, logic: Option<&str>) -> Result<Solver, String> {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         let (prog, args) = parts.split_first().ok_or("empty --solver command")?;
         let mut child = Command::new(prog)
@@ -763,7 +815,9 @@ impl Solver {
         let out = BufReader::new(child.stdout.take().unwrap());
         let mut s = Solver { child, inp, out, log: log.then(String::new) };
         s.send("(set-option :produce-models true)")?;
-        s.send("(set-logic QF_BV)")?;
+        if let Some(l) = logic {
+            s.send(&format!("(set-logic {l})"))?;
+        }
         Ok(s)
     }
 
@@ -904,9 +958,28 @@ struct Smt<'a> {
     used: Vec<Pos>,
 }
 
+/// The offset method first; when it cannot follow the code, the array method.
+fn smt_any(s: &Setup, opt: &Options, o: &mut Outcome) {
+    // Ranges whose ends depend on the input are only known to the array method.
+    if !s.spans.is_empty() || !s.mod_spans.is_empty() {
+        arr::smt_arr(s, opt, o);
+        return;
+    }
+    smt(s, opt, o);
+    if o.status != "unknown" || o.message.starts_with("cannot start the SMT solver") {
+        return;
+    }
+    o.at = None;
+    o.conditions = None;
+    o.uses.clear();
+    o.inputs.clear();
+    o.state.clear();
+    arr::smt_arr(s, opt, o);
+}
+
 fn smt(s: &Setup, opt: &Options, o: &mut Outcome) {
     o.method = "smt";
-    let sv = match Solver::start(&opt.solver, opt.emit.is_some()) {
+    let sv = match Solver::start(&opt.solver, opt.emit.is_some(), Some("QF_BV")) {
         Ok(sv) => sv,
         Err(e) => {
             o.message = e;
@@ -985,8 +1058,13 @@ fn expr_width(s: &Setup) -> Option<u32> {
         if let OpKind::Assert(a) = s.p.ops[i].kind {
             let ann = &s.p.annots[a as usize];
             for c in &ann.conds {
-                if let Lhs::Expr(e) = &c.lhs {
-                    all.push(e);
+                match &c.lhs {
+                    Lhs::Expr(e) => all.push(e),
+                    Lhs::Span(a, b) => {
+                        all.push(a);
+                        all.push(b);
+                    }
+                    Lhs::Range(..) => {}
                 }
                 all.push(&c.rhs);
             }
@@ -1010,6 +1088,8 @@ fn bound(e: &Expr, max: u128, pos: u128, olds: u128) -> u128 {
         Expr::Name(_) => max.max(pos),
         Expr::Steps | Expr::Out | Expr::Read | Expr::Last => u64::MAX as u128,
         Expr::OldRef(_) => olds,
+        Expr::Pos(_) | Expr::Next0(_) | Expr::Prev0(_) => pos,
+        Expr::AtPos(_) => max,
         Expr::Old(x) | Expr::Neg(x) => bound(x, max, pos, olds),
         Expr::Bin(op, a, b) => {
             let (x, y) = (bound(a, max, pos, olds), bound(b, max, pos, olds));
@@ -1206,6 +1286,16 @@ impl<'a> Smt<'a> {
                 None => return Err(unknown("old(...) has no saved value here", at)),
             },
             Expr::Old(_) => return Err(unknown("old(...) is only allowed inside a contract", at)),
+            Expr::Pos(a) => {
+                let off = self.addr(a, st, at)?;
+                format!("(bvadd {} {})", self.p0, bv(off as i128, w))
+            }
+            Expr::Next0(_) | Expr::Prev0(_) => return Err(unknown("next0 and prev0 need the array method", at)),
+            Expr::AtPos(x) => {
+                let off = self.position(x, st, at)?;
+                let c = self.cell(st, off, at, "an annotation reads")?;
+                self.zext(&c)
+            }
             Expr::Steps | Expr::Out | Expr::Read | Expr::Last => {
                 return Err(unknown("prove --method smt cannot reason about steps, out, read or last; use --method exhaustive", at))
             }
@@ -1259,10 +1349,24 @@ impl<'a> Smt<'a> {
                 let l = self.term(e, st, at)?;
                 Ok(smt_cmp(c.op, &l, &r))
             }
-            Lhs::Range(a, b) => {
-                let (x, y) = (self.addr(a, st, at)?, self.addr(b, st, at)?);
-                if y < x || y - x > 4096 {
-                    return Err(unknown(format!("`{}`: the range is too large or reversed", c.text), at));
+            Lhs::Range(..) | Lhs::Span(..) => {
+                let (x, y) = match &c.lhs {
+                    Lhs::Range(a, b) => (self.addr(a, st, at)?, self.addr(b, st, at)?),
+                    Lhs::Span(a, b) => {
+                        // Ends known from the pointer and marks; anything else needs the array method.
+                        let end = |z: &Self, e: &Expr| match e {
+                            Expr::Pos(a) => z.addr(a, st, at),
+                            e => z.position(e, st, at),
+                        };
+                        (end(self, a)?, end(self, b)?)
+                    }
+                    Lhs::Expr(_) => unreachable!(),
+                };
+                if y < x {
+                    return Ok("true".into());
+                }
+                if y - x > 4096 {
+                    return Err(unknown(format!("`{}`: the range is too large", c.text), at));
                 }
                 let mut parts = Vec::new();
                 for i in x..=y {
@@ -1301,6 +1405,8 @@ impl<'a> Smt<'a> {
                 self.p0 = self.fresh("p", &es)?;
                 let lo = s.frame.keys().next().copied().unwrap_or(0).min(0);
                 let z = bv(0, self.ew);
+                // p0 itself in range too, or p0+lo could pass the top and wrap.
+                self.hyps.push(format!("(bvsle {z} {})", self.p0));
                 self.hyps.push(format!("(bvsle {z} (bvadd {} {}))", self.p0, bv(lo as i128, self.ew)));
                 self.hyps.push(format!("(bvsle {} {})", self.p0, bv(s.cfg.tape_limit as i128, self.ew)));
             }
@@ -1831,6 +1937,8 @@ impl<'a> Setup<'a> {
             modifies: None,
             pinned: HashMap::new(),
             bounds: HashMap::new(),
+            spans: Vec::new(),
+            mod_spans: Vec::new(),
         }
     }
 }
