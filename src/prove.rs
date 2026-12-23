@@ -628,7 +628,7 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
                 // When every input can be run afterwards, the solver gets a short look.
                 let fits = input_count(&s).is_some_and(|n| n <= opt.max_cases as u128);
                 let quick = Options { quick: if fits { Some(QUICK_MS) } else { None }, ..opt.clone() };
-                smt_checked(&s, &quick, &mut o);
+                smt_checked(&s, &quick, &mut o, false);
                 done = o.status != "unknown";
                 if !done {
                     let why = std::mem::take(&mut o.message);
@@ -641,7 +641,7 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
                             o.at = None;
                             o.conditions = None;
                             o.uses.clear();
-                            smt_checked(&s, opt, &mut o);
+                            smt_checked(&s, opt, &mut o, false);
                         }
                         done = true;
                     } else {
@@ -674,7 +674,7 @@ fn prove_one(p: &Program, i: usize, cfg: &Config, opt: &Options) -> Outcome {
                 }
             }
             if !done {
-                smt_checked(&s, opt, &mut o);
+                smt_checked(&s, opt, &mut o, opt.method == Method::Smt);
             }
         }
     }
@@ -1405,28 +1405,87 @@ struct Smt<'a> {
 /// The solver, then a check of its counterexample: with loop invariants and inner
 /// contracts it works from what they say, so when they say too little it can come
 /// up with inputs that in fact pass. Those are run, and only a real failure counts.
-fn smt_checked(s: &Setup, opt: &Options, o: &mut Outcome) {
+/// When they pass, other inputs are run to look for a real failure: the cells at the
+/// solver's failing point, taken as inputs, and with `search`, every input when they
+/// fit in --max-cases.
+fn smt_checked(s: &Setup, opt: &Options, o: &mut Outcome, search: bool) {
     smt_any(s, opt, o);
     if o.status != "failed" {
         return;
     }
-    let vals: Option<Vec<i64>> = s
-        .frame
-        .iter()
-        .map(|(off, name)| s.pinned.get(off).copied().or_else(|| o.inputs.iter().find(|v| &v.name == name).map(|v| v.value)))
-        .collect();
-    let Some(vals) = vals else { return };
-    let mut run = Outcome { status: "unknown", ..o.clone() };
+    let frame_vals = |pick: &dyn Fn(&String) -> Option<i64>| -> Option<Vec<i64>> {
+        s.frame.iter().map(|(off, name)| s.pinned.get(off).copied().or_else(|| pick(name))).collect()
+    };
+    let from_inputs = |name: &String| o.inputs.iter().find(|v| &v.name == name).map(|v| v.value);
+    let Some(vals) = frame_vals(&from_inputs) else { return };
     let one = Options { timeout: opt.timeout.max(10.0), ..opt.clone() };
-    if exhaustive_with(s, &one, &mut run, Some(vals)).is_err() || run.status == "failed" {
+    // Run one input: None when it cannot be run.
+    let run_one = |vals: Vec<i64>| -> Option<Outcome> {
+        let mut run = Outcome { status: "unknown", ..o.clone() };
+        exhaustive_with(s, &one, &mut run, Some(vals)).is_ok().then_some(run)
+    };
+    let what = o.message.split("; for example").next().unwrap_or("").to_string();
+    // What a failing run says, after "first: <inputs>: ".
+    let reason = |run: &Outcome| {
+        let first = format!("first: {}: ", show(&run.inputs));
+        run.message.find(&first).map(|k| run.message[k + first.len()..].to_string()).unwrap_or(run.message.clone())
+    };
+    // When the code really fails, advice on what to add to the invariant is beside the point.
+    let plain = what.split("; add ").next().unwrap_or("").to_string();
+    match run_one(vals.clone()) {
+        // It cannot be run: the solver's report stands.
+        None => return,
+        Some(run) if run.status == "failed" => {
+            o.message = format!("{plain}; for example with inputs {}, which fails when run: {}", show(&o.inputs), reason(&run));
+            return;
+        }
+        Some(_) => {}
+    }
+    let example = show(&o.inputs);
+    // The cells where the solver's condition fails, as inputs: for a loop at the start
+    // of the contract these are often a real failing input.
+    let from_state = |name: &String| o.state.iter().find(|v| &v.name == name).map(|v| v.value).or_else(|| from_inputs(name));
+    let mut found: Option<Outcome> = None;
+    if let Some(v2) = frame_vals(&from_state).filter(|v2| *v2 != vals) {
+        found = run_one(v2).filter(|r| r.status == "failed");
+    }
+    let mut all_pass = false;
+    if found.is_none() && search && input_count(s).is_some_and(|n| n <= opt.max_cases as u128) {
+        let mut run = Outcome { status: "unknown", inputs: Vec::new(), state: Vec::new(), ..o.clone() };
+        if exhaustive(s, opt, &mut run).is_ok() {
+            match run.status {
+                "failed" => found = Some(run),
+                "proved" => all_pass = true,
+                _ => {}
+            }
+        }
+    }
+    if let Some(run) = found {
+        let (what, why) = (&plain, reason(&run));
+        o.status = "failed";
+        o.message = match run.failing_cases.filter(|_| run.cases.is_some_and(|c| c > 1)) {
+            Some(n) => format!(
+                "{what}; running every input, {} of {} fail; first: {}: {why}",
+                group(n as u128),
+                group(run.cases.unwrap_or(0) as u128),
+                show(&run.inputs)
+            ),
+            None => format!("{what}; for example with inputs {}, which fails when run: {why}", show(&run.inputs)),
+        };
+        o.at = run.at;
+        o.inputs = run.inputs;
+        o.state.clear();
+        o.failing_cases = run.failing_cases.filter(|_| run.cases.is_some_and(|c| c > 1));
         return;
     }
-    let what = o.message.split("; for example").next().unwrap_or("").to_string();
     o.status = "unknown";
-    o.message = format!(
-        "{what}, going by the loop invariants and inner contracts alone; but the solver's example ({}) passes when run, so they may say too little to prove it",
-        show(&o.inputs)
-    );
+    o.message = if all_pass {
+        format!("{what}, going by the loop invariants and inner contracts alone; but every input passes when run, so they say too little to prove it")
+    } else {
+        format!(
+            "{what}, going by the loop invariants and inner contracts alone; but the solver's example ({example}) passes when run, so they may say too little to prove it, or another input may fail"
+        )
+    };
     o.inputs.clear();
     o.state.clear();
 }

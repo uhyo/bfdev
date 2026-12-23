@@ -369,9 +369,13 @@ invariant may mean the code is wrong, or that the invariant says too little.
 
 The solver reasons from what the invariants and inner contracts say, so when they say
 too little it can name inputs that in fact pass. prove runs every counterexample the
-solver finds before it reports a failure. If those inputs pass, the contract is not
-proved (exit 6) and the message says the invariants may say too little; with `auto`,
-running every input then decides it when they fit in `--max-cases`.
+solver finds before it reports a failure, and when it passes, also the cell values at
+the point where the condition fails, taken as inputs. With `--method smt` it then runs
+every input when they fit in `--max-cases`. A real failure, such as a loop that never
+finishes for some input, is reported with that input. If every input passes, the
+contract is not proved (exit 6) and the message says the invariants say too little; if
+not all were run, it names both causes. With `auto`, running every input decides it
+when they fit in `--max-cases`.
 
 #### Contracts inside contracts
 

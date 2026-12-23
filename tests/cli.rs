@@ -515,6 +515,50 @@ fn prove_finds_counterexamples_and_frame_violations() {
 }
 
 #[test]
+fn prove_smt_runs_inputs_before_blaming_invariants() {
+    if !have_solver() {
+        eprintln!("skipped: z3 is not installed");
+        return;
+    }
+    let src = |req: &str, code: &str| format!("{{layout M: a=0}}\n{{requires mark M {req} modifies a}}\n{code}\n{{ensures a=0}}\n");
+    // `--` from an odd value never reaches 0 (1, 255, 253, ...). The solver's example
+    // (a=0) passes when run; the cells where its condition fails (a=1) do not finish.
+    let f = temp("odd.bf", &src("a<=5", "[{invariant a<=255} --]"));
+    let (v, code) = json(&["prove", &f, "--method", "smt", "--no-cache"]);
+    assert_eq!(code, 4, "{v}");
+    let c = &v["contracts"][0];
+    let msg = c["message"].as_str().unwrap();
+    assert!(msg.contains("may not finish") && msg.contains("did not finish within"), "{v}");
+    assert!(!msg.contains("decreases") && !msg.contains("too little"), "{v}");
+    assert_eq!(c["inputs"][0]["value"].as_i64().unwrap() % 2, 1, "{v}");
+    // The same with an invariant that breaks: the break is reported as a real failure.
+    let f = temp("odd5.bf", &src("a<=5", "[{invariant a<=5} --]"));
+    let (v, code) = json(&["prove", &f, "--method", "smt", "--no-cache"]);
+    assert_eq!(code, 4, "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("fails when run"), "{v}");
+    // Here neither the solver's example nor those cells fail, so every input is run.
+    let f = temp("odd2.bf", &src("a>=2 a<=9", "++[{invariant a<=255} --]"));
+    let (v, code) = json(&["prove", &f, "--method", "smt", "--no-cache"]);
+    assert_eq!(code, 4, "{v}");
+    let c = &v["contracts"][0];
+    assert_eq!(c["failing_cases"], 4, "{v}");
+    assert!(c["message"].as_str().unwrap().contains("running every input, 4 of 8 fail; first: a=3: did not finish"), "{v}");
+    // With too many inputs to run them all, it is not proved, and both causes are named.
+    let (v, code) = json(&["prove", &f, "--method", "smt", "--no-cache", "--max-cases", "2"]);
+    assert_eq!(code, 6, "{v}");
+    let msg = v["contracts"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("passes when run") && msg.contains("say too little") && msg.contains("another input may fail"), "{v}");
+    // Every input passes: then the invariant is what says too little.
+    let g = temp(
+        "weak.bf",
+        "{layout M: a=0 b=1}\n{requires mark M a<=5 b=0 modifies a b}\n[{invariant a<=5} ->+<]\n{ensures p=M a=0 b=old(a)}\n",
+    );
+    let (v, code) = json(&["prove", &g, "--method", "smt", "--no-cache"]);
+    assert_eq!(code, 6, "{v}");
+    assert!(v["contracts"][0]["message"].as_str().unwrap().contains("every input passes when run, so they say too little"), "{v}");
+}
+
+#[test]
 fn prove_with_smt() {
     if !have_solver() {
         eprintln!("skipped: z3 is not installed");
@@ -526,16 +570,18 @@ fn prove_with_smt() {
     // A broken multiply: the restore loop moves one cell too far.
     let src = std::fs::read_to_string("examples/contracts/multiply.bf").unwrap().replace(">>[-<<+>>]", ">>[-<<<+>>>]");
     let f = temp("mulbug.bf", &src);
-    // The solver alone sees that the invariant breaks, but its example input passes
-    // when run (the break needs a pass of the loop), so it cannot call it a failure...
+    // The solver alone sees that the invariant breaks. Its example input may pass when
+    // run (the break needs a pass of the loop), so other inputs are run before it is
+    // called a failure.
     let (v, code) = json(&["prove", &f, "--method", "smt"]);
-    assert_eq!(code, 6, "{v}");
+    assert_eq!(code, 4, "{v}");
     let msg = v["contracts"][0]["message"].as_str().unwrap();
-    assert!(msg.contains("may break the invariant") && msg.contains("passes when run"), "{v}");
-    // ...and the default then runs every input, which finds the failing ones.
+    assert!(msg.contains("may break the invariant") && msg.contains("fail"), "{v}");
+    // The default fails it too, and running every input finds all the failing ones.
     let (v, code) = json(&["prove", &f]);
     assert_eq!(code, 4, "{v}");
-    assert_eq!(v["contracts"][0]["method"], "exhaustive", "{v}");
+    let (v, code) = json(&["prove", &f, "--method", "exhaustive"]);
+    assert_eq!(code, 4, "{v}");
     assert!(v["contracts"][0]["message"].as_str().unwrap().contains("first: a=1 b=1"), "{v}");
     // A loop that is not a known pattern and has no invariant cannot be proved.
     let g = temp("noinv.bf", "{layout M: a=0 b=1 t=2}{requires mark M t=0 modifies a b t}[->[->+<]<]{ensures p=M a=0}\n");
